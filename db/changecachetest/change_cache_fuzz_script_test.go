@@ -172,9 +172,9 @@ func decodeConfig(b []byte) fuzzConfig {
 	return cfg
 }
 
-// withLargestLimits returns c with the largest run size and tracker capacity a header can give. A lock hold may then
-// release 512 entries, more than any script allocates in practice, so every cascade drains in one hold as it does in
-// production.
+// withLargestLimits returns c with the largest run size and tracker capacity a header can give. The tracker then holds
+// 512 entries in flight, more than any script allocates in practice, so releases are cut into few runs and tickets
+// rarely wrap, as in production.
 func (c fuzzConfig) withLargestLimits() fuzzConfig {
 	c.RunSize = 32
 	c.TrackerCapacity = trackerCapacities[len(trackerCapacities)-1]
