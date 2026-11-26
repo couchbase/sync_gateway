@@ -821,10 +821,12 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 	//   - recentSequences for rapidly updated documents
 	//   - principal mutations that don't increment sequence
 	// We can cancel processing early in these scenarios.
-	// Check if this is a duplicate of an already processed sequence
-	if sequence < c.nextSequence && !change.Skipped {
-		// check for presence in skippedSeqs, it's possible that change.skipped can be marked false in recent sequence handling
-		// but this change is subsequently pushed to skipped before acquiring cache mutex in this function
+	// Check if this is a duplicate of an already processed sequence. Below nextSequence, only a sequence still in
+	// skippedSeqs may be released, as a late arrival. Membership is checked here even when change is already flagged
+	// Skipped: recent sequence handling sets the flag without the lock, so the sequence may have arrived by another
+	// path and left skippedSeqs since, and releasing the flagged copy would cache it twice. The flag can also be unset
+	// for a sequence pushed to skippedSeqs after that check.
+	if sequence < c.nextSequence {
 		if !c.WasSkipped(sequence) {
 			base.DebugfCtx(ctx, base.KeyCache, "  Ignoring duplicate of #%d", sequence)
 			return
@@ -864,14 +866,8 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 			c._releasePending(ctx)
 		}
 	} else if sequence > c.initialSequence.Load() {
-		// Out-of-order sequence received!
-		// Remove from skipped sequence queue
-		if !change.Skipped {
-			// Error removing from skipped sequences
-			base.DebugfCtx(ctx, base.KeyCache, "  Received unexpected out-of-order change - not in skippedSeqs (seq %d, expecting %d) doc %q / %q", sequence, c.nextSequence, base.UD(change.DocID), change.RevID)
-		} else {
-			base.DebugfCtx(ctx, base.KeyCache, "  Received previously skipped out-of-order change (seq %d, expecting %d) doc %q / %q ", sequence, c.nextSequence, base.UD(change.DocID), change.RevID)
-		}
+		// Out-of-order sequence received. The duplicate check above has confirmed it is still in skippedSeqs.
+		base.DebugfCtx(ctx, base.KeyCache, "  Received previously skipped out-of-order change (seq %d, expecting %d) doc %q / %q ", sequence, c.nextSequence, base.UD(change.DocID), change.RevID)
 
 		c._releaseEntry(change)
 		// The run holding it removes it from skipped once it is cached (see dispatchRun), so that lowSequence doesn't

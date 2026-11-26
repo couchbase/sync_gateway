@@ -520,3 +520,114 @@ func TestPutNotifyBuffer(t *testing.T) {
 		assert.Equal(t, []channels.ID{channels.NewID("A", 1)}, buf)
 	})
 }
+
+// TestFlaggedSkippedEntryOrdering covers entries that arrive already flagged Skipped. DocChanged flags a recent
+// sequence it finds in skippedSeqs without holding the change cache lock, so by the time the entry is ordered the
+// sequence may have arrived by another path, been released and left skippedSeqs. Ordering must then treat the flagged
+// copy as the duplicate it is: releasing it again would insert it into its channels a second time and append it to
+// their late logs twice, where a feed can read it twice. processEntry is called directly, which reproduces the state
+// DocChanged leaves after losing that race without needing a hook inside DocChanged.
+func TestFlaggedSkippedEntryOrdering(t *testing.T) {
+	// Sequence 1 is skipped and 2 released in order before each row runs.
+	const skippedSeq, inOrderSeq = uint64(1), uint64(2)
+	flagged := func(entry *LogEntry) *LogEntry {
+		entry.Skipped = true
+		return entry
+	}
+	for _, test := range []struct {
+		name        string
+		lateArrival bool                                  // whether skippedSeq arrives late, unflagged, before the copy
+		copyOf      func(tc *dispatchTestCache) *LogEntry // the entry ordered after the setup
+		wantRuns    uint64                                // runs dispatched by the copy's hold
+	}{
+		{
+			name:        "flagged copy after the late arrival is a duplicate",
+			lateArrival: true,
+			copyOf:      func(tc *dispatchTestCache) *LogEntry { return flagged(tc.docEntry(skippedSeq)) },
+			wantRuns:    0,
+		},
+		{
+			name:        "flagged unused copy after the late arrival is a duplicate",
+			lateArrival: true,
+			copyOf: func(tc *dispatchTestCache) *LogEntry {
+				return &LogEntry{Sequence: skippedSeq, UnusedSequence: true, Skipped: true, CollectionID: tc.collectionID}
+			},
+			wantRuns: 0,
+		},
+		{
+			name:        "unflagged copy after the late arrival is a duplicate",
+			lateArrival: true,
+			copyOf:      func(tc *dispatchTestCache) *LogEntry { return tc.docEntry(skippedSeq) },
+			wantRuns:    0,
+		},
+		{
+			name:     "flagged copy of a sequence released in order is a duplicate",
+			copyOf:   func(tc *dispatchTestCache) *LogEntry { return flagged(tc.docEntry(inOrderSeq)) },
+			wantRuns: 0,
+		},
+		{
+			name:     "flagged late arrival is released once",
+			copyOf:   func(tc *dispatchTestCache) *LogEntry { return flagged(tc.docEntry(skippedSeq)) },
+			wantRuns: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			removals := map[uint64]int{}
+			tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+				c.SetRemoveSkippedHookForTest(t, func(seq uint64) {
+					removals[seq]++
+				})
+			})
+			c := tc.cache
+
+			// The channel cache must exist before the late arrival, or nothing is appended to its late log.
+			single, err := c.channelCache.getSingleChannelCache(tc.ctx, channels.NewID("A", tc.collectionID))
+			require.NoError(t, err)
+			// Register as a feed does, so the late log keeps everything appended after this point for us to read,
+			// rather than purging entries nobody is listening to.
+			lateFeedSince := single.RegisterLateSequenceClient()
+			numInLateFeed := func(seq uint64) int {
+				entries, _, err := single.GetLateSequencesSince(lateFeedSince)
+				require.NoError(t, err)
+				n := 0
+				for _, entry := range entries {
+					if entry.Sequence == seq {
+						n++
+					}
+				}
+				return n
+			}
+
+			// With no room in pending, 2 skips 1 at once. The cache reads its options under its lock.
+			func() {
+				c.lock.Lock()
+				defer c.lock.Unlock()
+				c.options.CachePendingSeqMaxNum = 0
+			}()
+			c.processEntry(tc.ctx, tc.docEntry(inOrderSeq))
+			require.True(t, c.WasSkipped(skippedSeq))
+
+			wantRemovals, wantInLateFeed := 0, 0
+			if test.lateArrival {
+				c.processEntry(tc.ctx, tc.docEntry(skippedSeq))
+				require.False(t, c.WasSkipped(skippedSeq))
+				wantRemovals, wantInLateFeed = 1, 1
+			}
+
+			copyEntry := test.copyOf(tc)
+			_, _, firstTicket := c.DispatchStateForTest(t)
+			c.processEntry(tc.ctx, copyEntry)
+			_, _, nextTicket := c.DispatchStateForTest(t)
+
+			assert.Equal(t, test.wantRuns, nextTicket-firstTicket, "runs dispatched by the copy's hold")
+			if test.wantRuns > 0 {
+				wantRemovals, wantInLateFeed = 1, 1
+			}
+			assert.Equal(t, wantRemovals, removals[skippedSeq], "times %d left skippedSeqs", skippedSeq)
+			assert.Equal(t, wantInLateFeed, numInLateFeed(skippedSeq), "times a late feed on channel A reads %d", skippedSeq)
+			assert.Zero(t, numInLateFeed(inOrderSeq), "%d was never late", inOrderSeq)
+			assert.Zero(t, removals[inOrderSeq], "%d was never skipped", inOrderSeq)
+			assert.Equal(t, wantRemovals == 0, c.WasSkipped(skippedSeq), "%d is skipped until it arrives", skippedSeq)
+		})
+	}
+}
