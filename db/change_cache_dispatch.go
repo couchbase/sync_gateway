@@ -83,9 +83,17 @@ func (c *changeCache) _dispatchReleased(ctx context.Context) {
 	c.released = c.released[:0]
 }
 
-// _cutRuns cuts the entries released during this lock hold into runs of at most runSize, gives each the next ticket,
-// and passes them to dispatch in ticket order. An inner run's releasedThrough is its last entry's sequence; the final
-// run's is nextSequence-1, so the watermark also covers ranges skipped at the end of the release.
+// _cutRuns cuts the released entries into runs of at most runSize, gives each the next ticket, and passes them to
+// dispatch in ticket order. The final run's releasedThrough is nextSequence-1, so the watermark also covers ranges
+// skipped at the end of the release.
+//
+// An inner run's releasedThrough is the highest sequence it holds, counting an unused range's end, wherever that
+// entry is in the run. A late sequence or an unused range released from skippedSeqs is below nextSequence, so it can
+// follow higher sequences in the release, and a run ending in one still covers the higher sequences before it. The
+// value is never too high: when an entry is released, every sequence below nextSequence has either been released
+// before it, and so is in this run or an earlier one, or is in skippedSeqs, which the stable sequence accounts for.
+// A run holding only lower sequences gets a releasedThrough below an earlier run's, which is harmless, since the
+// tracker moves the watermark to the highest releasedThrough among the runs it retires.
 // Callers must hold c.lock.
 func (c *changeCache) _cutRuns(dispatch func(dispatchRun)) {
 	numRuns := (len(c.released) + c.runSize - 1) / c.runSize
@@ -99,8 +107,10 @@ func (c *changeCache) _cutRuns(dispatch func(dispatchRun)) {
 		if i == numRuns-1 {
 			run.releasedThrough = c.nextSequence - 1
 		} else {
-			last := run.entries[len(run.entries)-1]
-			run.releasedThrough = max(last.Sequence, last.EndSequence)
+			// released through will be the highest sequence in the run
+			for _, entry := range run.entries {
+				run.releasedThrough = max(run.releasedThrough, entry.Sequence, entry.EndSequence)
+			}
 		}
 		dispatch(run)
 	}

@@ -687,9 +687,9 @@ func (c *changeCache) _orderUnusedRange(ctx context.Context, fromSequence, toSeq
 		//
 		// Waking as the range arrives would send the wake with the watermark at 100.
 		//
-		// This is the only ordering call in its hold, so the entry is first in the release and only a resumed drain,
-		// of higher sequences, can follow it. It ends an inner run only at a run size of 1, and that run's
-		// releasedThrough, the range's end, is then below the watermark, which only ever rises.
+		// The entry may sit anywhere in its run, before or after higher sequences, and the run's releasedThrough is
+		// still right: an inner run takes the highest sequence it holds (see _cutRuns), and the range's end is below
+		// nextSequence, so it never raises releasedThrough past anything unreleased.
 		if removed {
 			c.released = append(c.released, &LogEntry{Sequence: fromSequence, EndSequence: toSequence, UnusedSequence: true})
 			c.releaseBudget--
