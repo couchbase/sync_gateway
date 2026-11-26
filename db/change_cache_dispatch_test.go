@@ -229,11 +229,15 @@ func TestCutRuns(t *testing.T) {
 		seqs            []uint64
 		releasedThrough uint64
 	}
+	// late is an entry released on the late path: below nextSequence when released, so it may follow higher
+	// sequences.
+	late := func(seq uint64) *LogEntry { return &LogEntry{Sequence: seq, Skipped: true} }
 	for _, test := range []struct {
-		name     string
-		runSize  int
-		released []*LogEntry
-		want     []wantRun
+		name         string
+		runSize      int
+		released     []*LogEntry
+		nextSequence uint64 // derived from released when 0: one past its highest sequence
+		want         []wantRun
 	}{
 		{
 			name:    "nothing released cuts no runs",
@@ -318,6 +322,96 @@ func TestCutRuns(t *testing.T) {
 				{seqs: []uint64{21}, releasedThrough: 21},
 			},
 		},
+		// The rows below place late sequences and unused ranges behind higher sequences, as they land once entries
+		// from one lock hold can still be waiting to be cut when the next hold releases more. An inner run's
+		// releasedThrough is the highest sequence it holds, wherever that is in the run.
+		{
+			name:     "a late sequence at the front of an inner run",
+			runSize:  2,
+			released: []*LogEntry{late(95), {Sequence: 107}, {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{95, 107}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "a late sequence in the middle of an inner run",
+			runSize:  3,
+			released: []*LogEntry{{Sequence: 106}, late(95), {Sequence: 107}, {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{106, 95, 107}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "a late sequence at the end of an inner run",
+			runSize:  2,
+			released: []*LogEntry{{Sequence: 107}, late(95), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107, 95}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "two late sequences ending an inner run",
+			runSize:  3,
+			released: []*LogEntry{{Sequence: 107}, late(95), late(96), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107, 95, 96}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			// The run's releasedThrough is below the run before it. The tracker keeps the highest releasedThrough
+			// among the runs it retires, so the watermark doesn't move back.
+			name:     "an inner run holding only a late sequence",
+			runSize:  1,
+			released: []*LogEntry{{Sequence: 107}, late(95), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107}, releasedThrough: 107},
+				{seqs: []uint64{95}, releasedThrough: 95},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:         "a late sequence as the final run, with skipped sequences after the release",
+			runSize:      1,
+			released:     []*LogEntry{{Sequence: 107}, late(95)},
+			nextSequence: 110,
+			want: []wantRun{
+				{seqs: []uint64{107}, releasedThrough: 107},
+				{seqs: []uint64{95}, releasedThrough: 109},
+			},
+		},
+		{
+			name:     "a late sequence behind entries waiting from an earlier hold",
+			runSize:  2,
+			released: []*LogEntry{{Sequence: 105}, {Sequence: 106}, {Sequence: 107}, late(95), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{105, 106}, releasedThrough: 106},
+				{seqs: []uint64{107, 95}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "an unused range released from skipped at the end of an inner run, behind higher sequences",
+			runSize:  2,
+			released: []*LogEntry{{Sequence: 107}, {Sequence: 101, EndSequence: 104, UnusedSequence: true}, {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107, 101}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:         "the final run covers sequences skipped after the release",
+			runSize:      2,
+			released:     docEntries(10, 12),
+			nextSequence: 20,
+			want: []wantRun{
+				{seqs: []uint64{10, 11}, releasedThrough: 11},
+				{seqs: []uint64{12}, releasedThrough: 19},
+			},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			nextSequence := uint64(10)
@@ -327,6 +421,9 @@ func TestCutRuns(t *testing.T) {
 			}
 			for _, entry := range test.released {
 				nextSequence = max(nextSequence, entry.Sequence+1)
+			}
+			if test.nextSequence != 0 {
+				nextSequence = test.nextSequence
 			}
 			c := &changeCache{
 				runSize:      test.runSize,
@@ -348,6 +445,13 @@ func TestCutRuns(t *testing.T) {
 				assert.Equal(t, test.want[i].seqs, seqs, "run %d entries", i)
 				assert.Equal(t, test.want[i].releasedThrough, run.releasedThrough, "run %d releasedThrough", i)
 				assert.Equal(t, uint64(firstTicket+i), run.ticket, "run %d ticket", i)
+
+				// Whatever the expected values say: a run covers its own entries, and nothing at or past
+				// nextSequence, which hasn't been released.
+				for _, entry := range run.entries {
+					assert.GreaterOrEqual(t, run.releasedThrough, max(entry.Sequence, entry.EndSequence), "run %d releasedThrough covers its entries", i)
+				}
+				assert.Less(t, run.releasedThrough, nextSequence, "run %d releasedThrough is below nextSequence", i)
 			}
 			assert.Equal(t, uint64(firstTicket+len(runs)), c.nextTicket, "one ticket per run")
 		})
