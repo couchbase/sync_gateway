@@ -1732,8 +1732,8 @@ func (c *changeCache) ProcessEntryForTest(_ testing.TB, ctx context.Context, cha
 	c.processEntry(ctx, change)
 }
 
-// SetDispatchLimitsForTest replaces the run size and completion tracker capacity, so a test can fill the tracker and
-// cut cascades short with a handful of entries. capacity must be a power of two, and runSize at least 1. Call between
+// SetDispatchLimitsForTest replaces the run size and completion tracker capacity, so a test can cut a release into
+// many runs and wrap tickets around the tracker with a handful of entries. capacity must be a power of two, and runSize at least 1. Call between
 // Init and Start: Init leaves the cache locked until Start, so nothing can be using the tracker yet.
 func (c *changeCache) SetDispatchLimitsForTest(tb testing.TB, runSize int, capacity uint64) {
 	tb.Helper()
@@ -1744,12 +1744,12 @@ func (c *changeCache) SetDispatchLimitsForTest(tb testing.TB, runSize int, capac
 	c.runSize = runSize
 }
 
-// DispatchStateForTest reports, under the lock, the number of entries waiting in pending, the number of lock holds
-// that stopped releasing because their budget ran out, and the ticket the next run will take.
-func (c *changeCache) DispatchStateForTest(_ testing.TB) (numPending int, numPartialDrains, nextTicket uint64) {
+// DispatchStateForTest reports, under the lock, the number of entries waiting in pending and the ticket the next run
+// will take.
+func (c *changeCache) DispatchStateForTest(_ testing.TB) (numPending int, nextTicket uint64) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
-	return len(c.pendingLogs), c.numPartialDrains, c.nextTicket
+	return len(c.pendingLogs), c.nextTicket
 }
 
 // UpdateStatsForTest applies the cache's running stats to the database expvars.
