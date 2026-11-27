@@ -78,6 +78,13 @@ func (db *DatabaseContext) StartChangeCache(t *testing.T, ctx context.Context) {
 	db.mutationListener.OnChangeCallback = db.changeCache.DocChanged
 	db.changeCache.lock.Unlock()
 
+	// Start doesn't run here, as the cache takes its initial sequence from the first one it sees, so this starts the
+	// dispatch workers itself. Marking the cache started lets Stop shut them down.
+	if !db.changeCache.started.CompareAndSwap(false, true) {
+		t.Fatal("change cache already started")
+	}
+	db.changeCache.startDispatchWorkers()
+
 	// start broadcast goroutine
 	db.mutationListener.StartNotifierBroadcaster(ctx)
 }
@@ -1343,6 +1350,8 @@ func (db *DatabaseContext) RestartChangeListener(t testing.TB, flushCache bool) 
 	db.mutationListener.Stop(ctx)
 
 	if flushCache {
+		// The listener has stopped, so nothing more is released; let what was released finish caching first.
+		db.changeCache.WaitForDispatchForTest(t)
 		require.NoError(t, db.changeCache.Clear(ctx))
 	}
 	var err error
@@ -1742,6 +1751,31 @@ func (c *changeCache) SetDispatchLimitsForTest(tb testing.TB, runSize int, capac
 	require.NoError(tb, err)
 	c.tracker = tracker
 	c.runSize = runSize
+	c.dispatchQueue = make(chan dispatchRun, tracker.Capacity())
+}
+
+// SetDispatchWorkersForTest sets the number of dispatch workers Start launches. Call between Init and Start.
+func (c *changeCache) SetDispatchWorkersForTest(tb testing.TB, workers int) {
+	tb.Helper()
+	require.GreaterOrEqual(tb, workers, 1)
+	c.options.DispatchWorkers = workers
+}
+
+// SetDispatchRunHookForTest installs a function a dispatch worker calls with each run's ticket before caching it, so a
+// test can hold a worker mid-run. Call between Init and Start, as the workers read it without a lock.
+func (c *changeCache) SetDispatchRunHookForTest(_ testing.TB, hook func(ticket uint64)) {
+	c.dispatchRunHook = hook
+}
+
+// WaitForDispatchForTest waits until every run cut so far has been cached and retired, watermark and notification
+// merge included, so a test can read the caches as a synchronous dispatch would have left them.
+func (c *changeCache) WaitForDispatchForTest(tb testing.TB) {
+	tb.Helper()
+	require.Eventually(tb, func() bool {
+		c.lock.RLock()
+		defer c.lock.RUnlock()
+		return c.runsDispatched.Load() == c.nextTicket-1
+	}, 10*time.Second, time.Millisecond, "change cache dispatch didn't finish")
 }
 
 // DispatchStateForTest reports, under the lock, the number of entries waiting in pending and the ticket the next run
@@ -2098,9 +2132,8 @@ func UnusedSeqChannelIDForTest() channels.ID {
 }
 
 // SetRemoveSkippedHookForTest installs a function called with each sequence that leaves the skipped list because it
-// arrived late. It runs on the delivering goroutine with the cache's write lock held, so it must not call back into
-// the cache. Install it between Init and Start: Init leaves the cache locked until Start, and the cache reads the hook
-// only under that lock, so installing it after Start would race.
+// arrived late. It runs on a dispatch worker, without the cache's lock, and several workers may call it at once.
+// Install it between Init and Start, as the workers read it without a lock.
 func (c *changeCache) SetRemoveSkippedHookForTest(_ testing.TB, hook func(seq uint64)) {
 	c.removeSkippedHook = hook
 }

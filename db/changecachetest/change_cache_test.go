@@ -3396,6 +3396,7 @@ type notification struct {
 type notifyCache interface {
 	GetChannelCacheForTest(t testing.TB) db.ChannelCache
 	DrainNotificationsForTest(tb testing.TB) channels.Set
+	WaitForDispatchForTest(tb testing.TB)
 }
 
 // notifyRecorder collects change notifications from a standalone cache. Notifications collect in the cache until a tick
@@ -3414,11 +3415,12 @@ func newNotifyRecorder(t *testing.T, cache notifyCache) *notifyRecorder {
 	return &notifyRecorder{cache: cache, channelCache: cache.GetChannelCacheForTest(t)}
 }
 
-// flush delivers everything merged since the last flush and returns what it delivered. The cache merges before
-// DocChanged returns, so a flush after DocChanged sees everything that call merged. Each flush delivers at most one
-// notification.
+// flush delivers everything merged since the last flush and returns what it delivered. It first waits for the
+// dispatch workers to cache and retire every run released so far, so a flush after DocChanged sees everything that
+// call merged. Each flush delivers at most one notification.
 func (r *notifyRecorder) flush(t *testing.T) []notification {
 	t.Helper()
+	r.cache.WaitForDispatchForTest(t)
 	before := len(r.notified)
 	if drained := r.cache.DrainNotificationsForTest(t); drained != nil {
 		r.notified = append(r.notified, notification{channels: drained, watermark: r.channelCache.GetHighCacheSequence()})
@@ -3837,6 +3839,7 @@ func TestMaxStableCachedWithSkippedSequence(t *testing.T) {
 
 	// With no gaps, everything cached is stable.
 	changeCache.ProcessEntryForTest(t, ctx, db.MakeTestLogEntry(101, "doc101", "1-a"))
+	changeCache.WaitForDispatchForTest(t)
 	changeCache.UpdateStatsForTest(t, ctx)
 	require.Equal(t, uint64(101), database.DbStats.Cache().HighSeqStable.Value())
 

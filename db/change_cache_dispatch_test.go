@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
@@ -65,6 +66,7 @@ func TestDispatchReleasedAdvancesSequences(t *testing.T) {
 	// requireSequences checks the high cache sequence, the publish cursor, and the validFrom of a channel cache
 	// created after the release.
 	requireSequences := func(t *testing.T, tc *dispatchTestCache, wantHigh uint64) {
+		tc.cache.WaitForDispatchForTest(t)
 		assert.Equal(t, wantHigh, tc.cache.channelCache.GetHighCacheSequence(), "high cache sequence")
 		impl, ok := tc.cache.channelCache.(*channelCacheImpl)
 		require.True(t, ok)
@@ -115,7 +117,8 @@ func TestDispatchReleasedAdvancesSequences(t *testing.T) {
 
 // TestDispatchReleasesWholeCascade covers how a lock hold's release is cut into runs. Ordering releases everything
 // it can, however many runs that takes: the tracker's capacity bounds the runs in flight, not what a hold releases,
-// so a cascade never waits in pending for the time-out once every sequence in it has arrived.
+// so a cascade never waits in pending for the time-out once every sequence in it has arrived. A hold whose release
+// needs more runs than the tracker holds waits for workers to retire runs, and returns once it has cut them all.
 func TestDispatchReleasesWholeCascade(t *testing.T) {
 	// requireState checks, after a hold, the next expected sequence, the number of entries left in pending, and the
 	// number of runs dispatched so far. Every run retires within its hold, so the watermark has to have reached
@@ -123,6 +126,7 @@ func TestDispatchReleasesWholeCascade(t *testing.T) {
 	requireState := func(t *testing.T, tc *dispatchTestCache, wantNext uint64, wantPending int, wantRuns uint64, msg string) {
 		t.Helper()
 		c := tc.cache
+		c.WaitForDispatchForTest(t)
 		c.lock.RLock()
 		defer c.lock.RUnlock()
 		assert.Equal(t, wantNext, c.nextSequence, "next sequence: %s", msg)
@@ -464,8 +468,8 @@ func TestCutRuns(t *testing.T) {
 
 			require.Len(t, runs, len(test.want), "number of runs")
 			for i, run := range runs {
-				seqs := make([]uint64, 0, len(run.entries))
-				for _, entry := range run.entries {
+				seqs := make([]uint64, 0, len(*run.entries))
+				for _, entry := range *run.entries {
 					seqs = append(seqs, entry.Sequence)
 				}
 				assert.Equal(t, test.want[i].seqs, seqs, "run %d entries", i)
@@ -474,7 +478,7 @@ func TestCutRuns(t *testing.T) {
 
 				// Whatever the expected values say: a run covers its own entries, and nothing at or past
 				// nextSequence, which hasn't been released.
-				for _, entry := range run.entries {
+				for _, entry := range *run.entries {
 					assert.GreaterOrEqual(t, run.releasedThrough, max(entry.Sequence, entry.EndSequence), "run %d releasedThrough covers its entries", i)
 				}
 				assert.Less(t, run.releasedThrough, nextSequence, "run %d releasedThrough is below nextSequence", i)
@@ -486,8 +490,9 @@ func TestCutRuns(t *testing.T) {
 
 // TestLateSequenceRemovedByItsRun covers late sequences through ordering, cutting and dispatch: a late arrival must
 // leave skippedSeqs from the run that holds it. Removing it from any later run would, once runs finish out of order,
-// let the stable sequence pass it before it is cached. While dispatch is synchronous a late arrival's hold releases
-// only that sequence, so its run is the hold's only run, whatever the dispatch limits.
+// let the stable sequence pass it before it is cached. With nothing else being released, a late arrival's hold
+// releases only that sequence, so its run is the hold's only run, whatever the dispatch limits. It runs one dispatch
+// worker, so that the run a removal happens in is the run that worker last started.
 func TestLateSequenceRemovedByItsRun(t *testing.T) {
 	// 1 and 2 are skipped, then a cascade larger than the tracker is released, then 1 and 2 arrive late, each in its
 	// own hold.
@@ -502,15 +507,20 @@ func TestLateSequenceRemovedByItsRun(t *testing.T) {
 		{name: "runs of three", runSize: 3, capacity: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			// removedBy is the ticket of the run dispatching when each sequence left skippedSeqs. Dispatch is
-			// synchronous, so that is the tracker's head: the run is retired only after its removals.
+			// removedBy is the ticket of the run dispatching when each sequence left skippedSeqs. Both hooks run on
+			// the one worker, and the test reads the map only after WaitForDispatchForTest.
 			removedBy := map[uint64]uint64{}
+			var dispatching uint64
 			tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
 				c.SetDispatchLimitsForTest(t, test.runSize, test.capacity)
+				c.SetDispatchWorkersForTest(t, 1)
+				c.SetDispatchRunHookForTest(t, func(ticket uint64) {
+					dispatching = ticket
+				})
 				c.SetRemoveSkippedHookForTest(t, func(seq uint64) {
 					_, dup := removedBy[seq]
 					assert.False(t, dup, "%d left skippedSeqs twice", seq)
-					removedBy[seq] = c.tracker.Head()
+					removedBy[seq] = dispatching
 				})
 			})
 			c := tc.cache
@@ -540,6 +550,7 @@ func TestLateSequenceRemovedByItsRun(t *testing.T) {
 				_, firstTicket := c.DispatchStateForTest(t)
 				c.processEntry(tc.ctx, tc.docEntry(seq))
 				_, nextTicket := c.DispatchStateForTest(t)
+				c.WaitForDispatchForTest(t)
 
 				assert.Equal(t, uint64(1), nextTicket-firstTicket, "runs dispatched by %d's hold", seq)
 				assert.Equal(t, firstTicket, removedBy[seq], "%d must leave skippedSeqs from its hold's run", seq)
@@ -729,11 +740,13 @@ func TestFlaggedSkippedEntryOrdering(t *testing.T) {
 				c.options.CachePendingSeqMaxNum = 0
 			}()
 			c.processEntry(tc.ctx, tc.docEntry(inOrderSeq))
+			c.WaitForDispatchForTest(t)
 			require.True(t, c.WasSkipped(skippedSeq))
 
 			wantRemovals, wantInLateFeed := 0, 0
 			if test.lateArrival {
 				c.processEntry(tc.ctx, tc.docEntry(skippedSeq))
+				c.WaitForDispatchForTest(t)
 				require.False(t, c.WasSkipped(skippedSeq))
 				wantRemovals, wantInLateFeed = 1, 1
 			}
@@ -742,6 +755,7 @@ func TestFlaggedSkippedEntryOrdering(t *testing.T) {
 			_, firstTicket := c.DispatchStateForTest(t)
 			c.processEntry(tc.ctx, copyEntry)
 			_, nextTicket := c.DispatchStateForTest(t)
+			c.WaitForDispatchForTest(t)
 
 			assert.Equal(t, test.wantRuns, nextTicket-firstTicket, "runs dispatched by the copy's hold")
 			if test.wantRuns > 0 {
@@ -754,4 +768,110 @@ func TestFlaggedSkippedEntryOrdering(t *testing.T) {
 			assert.Equal(t, wantRemovals == 0, c.WasSkipped(skippedSeq), "%d is skipped until it arrives", skippedSeq)
 		})
 	}
+}
+
+// heldDispatchCache starts a cache with one dispatch worker, runs of one entry and a tracker of two, whose worker
+// waits on hold before caching the first run. 2-4 wait in pending behind 1, so delivering 1 releases four runs, two
+// more than the tracker holds.
+func heldDispatchCache(t *testing.T, hold <-chan struct{}) *dispatchTestCache {
+	tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+		c.SetDispatchLimitsForTest(t, 1, 2)
+		c.SetDispatchWorkersForTest(t, 1)
+		c.SetDispatchRunHookForTest(t, func(ticket uint64) {
+			if ticket == 1 {
+				<-hold
+			}
+		})
+	})
+	for seq := uint64(2); seq <= 4; seq++ {
+		tc.cache.processEntry(tc.ctx, tc.docEntry(seq))
+	}
+	return tc
+}
+
+// requireClosed waits for ch to close, failing with msg if it doesn't.
+func requireClosed(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}, 10*time.Second, time.Millisecond, msg)
+}
+
+// TestDispatchWaitsForTrackerRoom covers the capacity wait. A hold whose release needs more runs than the tracker has
+// room for waits, with the lock released, until a worker retires a run, and returns only once it has cut every run.
+// A lost wake-up would leave the hold waiting with room free, which the test would see as a hang.
+func TestDispatchWaitsForTrackerRoom(t *testing.T) {
+	hold := make(chan struct{})
+	tc := heldDispatchCache(t, hold)
+	c := tc.cache
+
+	holdDone := make(chan struct{})
+	go func() {
+		defer close(holdDone)
+		c.processEntry(tc.ctx, tc.docEntry(1))
+	}()
+	// The hold cuts the first two runs, filling the tracker while the worker is held on the first, then waits.
+	require.Eventually(t, func() bool { return c.admitWaiters.Load() == 1 }, 10*time.Second, time.Millisecond,
+		"the hold must wait for tracker room")
+	select {
+	case <-holdDone:
+		require.FailNow(t, "the hold returned with runs left to cut")
+	default:
+	}
+	// The wait released the lock, so other callers can take it.
+	numPending, nextTicket := c.DispatchStateForTest(t)
+	assert.Zero(t, numPending, "the hold released all of 1-4")
+	assert.Equal(t, uint64(3), nextTicket, "two runs cut before the wait")
+
+	close(hold)
+	requireClosed(t, holdDone, "the hold must be woken once runs retire, and cut the rest")
+	c.WaitForDispatchForTest(t)
+	assert.Zero(t, c.admitWaiters.Load())
+	_, nextTicket = c.DispatchStateForTest(t)
+	assert.Equal(t, uint64(5), nextTicket, "one run for each of 1-4")
+	assert.Equal(t, uint64(4), c.channelCache.GetHighCacheSequence(), "watermark")
+}
+
+// TestDispatchStopWhileWaiting covers stopping the cache with a hold waiting for tracker room and a worker mid-run.
+// The waiting hold must return without cutting what is left, which the stopping database doesn't need, and Stop must
+// wait for the worker to finish its run and exit rather than leave it running.
+func TestDispatchStopWhileWaiting(t *testing.T) {
+	hold := make(chan struct{})
+	tc := heldDispatchCache(t, hold)
+	c := tc.cache
+
+	holdDone := make(chan struct{})
+	go func() {
+		defer close(holdDone)
+		c.processEntry(tc.ctx, tc.docEntry(1))
+	}()
+	require.Eventually(t, func() bool { return c.admitWaiters.Load() == 1 }, 10*time.Second, time.Millisecond,
+		"the hold must wait for tracker room")
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		c.Stop(tc.ctx)
+	}()
+	requireClosed(t, holdDone, "a stop must wake the waiting hold")
+	func() {
+		c.lock.RLock()
+		defer c.lock.RUnlock()
+		assert.Empty(t, c.released, "the waiting hold drops what it had left to cut")
+		assert.Zero(t, c.releasedHead)
+		assert.Equal(t, uint64(3), c.nextTicket, "no run cut after the stop")
+	}()
+	select {
+	case <-stopDone:
+		require.FailNow(t, "Stop returned with a worker still mid-run")
+	default:
+	}
+
+	close(hold)
+	requireClosed(t, stopDone, "Stop must return once the worker finishes its run")
 }

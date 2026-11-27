@@ -247,5 +247,6 @@ func TestAddPendingLogsStaleRangeAdvancesHighCacheSequence(t *testing.T) {
 	})
 	require.Equal(t, uint64(9), testChangeCache.GetNextSequenceForTest(t))
 
+	testChangeCache.WaitForDispatchForTest(t)
 	assert.Equal(t, uint64(8), testChangeCache.channelCache.GetHighCacheSequence())
 }

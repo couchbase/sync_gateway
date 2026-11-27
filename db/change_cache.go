@@ -77,13 +77,19 @@ type changeCache struct {
 	started               base.AtomicBool               // Set by the Start method
 	stopped               base.AtomicBool               // Set by the Stop method
 	skippedSeqs           *SkippedSequenceSkiplist      // Skipped sequences still pending on the DCP caching feed
-	removeSkippedHook     func(seq uint64)              // Called with each sequence that leaves skippedSeqs on arrival, so tests can observe late arrivals. Read and called under the lock.
+	removeSkippedHook     func(seq uint64)              // Called with each sequence that leaves skippedSeqs on arrival, so tests can observe late arrivals. Called on a dispatch worker, without the lock; set before Start.
+	dispatchRunHook       func(ticket uint64)           // Called by a dispatch worker as it starts each run, so tests can hold a worker. Set before Start.
 	released              []*LogEntry                   // Entries released by ordering, in release order, waiting to be cut into runs by _dispatchReleased. Guarded by the lock; empty between holds.
 	releasedHead          int                           // Index in released of the first entry not yet cut into a run. Guarded by the lock.
 	tracker               *dispatchtracker.Tracker      // Retires runs in ticket order and gives the watermark. Created by Init.
 	runSize               int                           // Maximum number of entries in one run: dispatchtracker.RunSize, smaller in tests.
 	nextTicket            uint64                        // Ticket for the next run. Guarded by the lock; starts at 1.
-	retiredScratch        []*[]channels.ID              // Reused to collect the buffers of runs the tracker retires. Guarded by the lock.
+	dispatchQueue         chan dispatchRun              // Runs waiting for a dispatch worker. Holds as many runs as the tracker, so a send under the lock never blocks.
+	dispatchWorkersWG     sync.WaitGroup                // The dispatch workers, waited for by Stop.
+	admitCond             *sync.Cond                    // Signalled when a retire frees tracker room; ordering holds wait on it, which releases the lock.
+	admitWaiters          atomic.Int32                  // Ordering holds waiting on admitCond. Raised under the lock before checking the tracker; see _waitForRoom.
+	lateInFlight          lateInFlight                  // Late sequences released but not yet removed from skippedSeqs by their run.
+	runsDispatched        atomic.Uint64                 // Runs a dispatch worker has finished, retire included.
 	lock                  sync.RWMutex                  // Coordinates access to struct fields
 	options               CacheOptions                  // Cache config
 	terminator            chan bool                     // Signal termination of background goroutines
@@ -135,6 +141,7 @@ type CacheOptions struct {
 	CachePendingSeqMaxNum  int           // Max number of pending sequences before skipping
 	CacheSkippedSeqMaxWait time.Duration // Max wait for skipped sequence before abandoning
 	MaxRunsInFlight        uint64        // Completion tracker capacity, in runs; must pass dispatchtracker.ValidateCapacity. Default and minimum dispatchtracker.MinCapacity (1024)
+	DispatchWorkers        int           // Goroutines caching released runs into the channel caches. Zero means DefaultDispatchWorkers.
 	// Broadcast ticker intervals for waking continuous _changes feeds. Zero means use the package default
 	// (DefaultBroadcastChangesTime / SkippedSequenceBroadcastChangesTime). Internal tuning knob - primarily
 	// so tests can avoid the 500ms skipped-sequence slow mode dominating runtime. Not exposed via REST config.
@@ -148,6 +155,7 @@ func DefaultCacheOptions() CacheOptions {
 		CachePendingSeqMaxNum:            DefaultCachePendingSeqMaxNum,
 		CacheSkippedSeqMaxWait:           DefaultSkippedSeqMaxWait,
 		MaxRunsInFlight:                  dispatchtracker.MinCapacity,
+		DispatchWorkers:                  DefaultDispatchWorkers,
 		BroadcastChangesInterval:         DefaultBroadcastChangesTime,
 		SkippedSequenceBroadcastInterval: SkippedSequenceBroadcastChangesTime,
 		ChannelCacheOptions: ChannelCacheOptions{
@@ -208,7 +216,14 @@ func (c *changeCache) Init(ctx context.Context, dbContext *DatabaseContext, chan
 	}
 	c.tracker = tracker
 	c.runSize = dispatchtracker.RunSize
+	// Tickets start at 1, the tracker's first head: its empty slots hold ticket 0, so a ticket 0 would look completed.
 	c.nextTicket = 1
+	c.dispatchQueue = make(chan dispatchRun, tracker.Capacity())
+	c.admitCond = sync.NewCond(&c.lock)
+	c.lateInFlight.seqs = make(map[uint64]struct{})
+	if c.options.DispatchWorkers <= 0 {
+		c.options.DispatchWorkers = DefaultDispatchWorkers
+	}
 
 	base.InfofCtx(ctx, base.KeyCache, "Initializing changes cache for %s with options %+v", base.UD(c.db.Name), c.options)
 
@@ -247,7 +262,19 @@ func (c *changeCache) Start(initialSequence uint64) error {
 		return errors.New("changeCache already started")
 	}
 
+	// Started only now, so no worker runs before the initial sequence is set.
+	c.startDispatchWorkers()
+
 	return nil
+}
+
+// startDispatchWorkers launches the dispatch workers, which Stop waits for. Released runs are cached only once they
+// have started, so every path that starts the cache must call it.
+func (c *changeCache) startDispatchWorkers() {
+	c.dispatchWorkersWG.Add(c.options.DispatchWorkers)
+	for range c.options.DispatchWorkers {
+		go c.dispatchWorker(c.logCtx)
+	}
 }
 
 // Stops the cache. Clears its state and tells the housekeeping task to stop.
@@ -267,12 +294,31 @@ func (c *changeCache) Stop(ctx context.Context) {
 	// their loop
 	close(c.terminator)
 
-	// Wait for changeCache background tasks to finish.
+	// Wake ordering holds waiting for tracker room, so they see stopped and drop what they have left.
+	c.wakeAdmitWaiters()
+
+	// Wait for changeCache background tasks and dispatch workers to finish.
 	waitForBGTCompletion(ctx, BGTCompletionMaxWait, c.backgroundTasks, c.db.Name)
+	c.waitForDispatchWorkers(ctx, BGTCompletionMaxWait)
 
 	c.lock.Lock()
 	c.logsDisabled = true
 	c.lock.Unlock()
+}
+
+// waitForDispatchWorkers waits up to maxWait for the dispatch workers to exit after the terminator closes, and warns
+// if they don't. A worker in the middle of a run finishes it first.
+func (c *changeCache) waitForDispatchWorkers(ctx context.Context, maxWait time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		c.dispatchWorkersWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(maxWait):
+		base.WarnfCtx(ctx, "Timed out after %v waiting for change cache dispatch workers to stop for database %s", maxWait, base.MD(c.db.Name))
+	}
 }
 
 // drainNotifications passes every channel merged since the last drain to apply, which must not keep the set. The
@@ -825,7 +871,9 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 	// path and left skippedSeqs since, and releasing the flagged copy would cache it twice. The flag can also be unset
 	// for a sequence pushed to skippedSeqs after that check.
 	if sequence < c.nextSequence {
-		if !c.WasSkipped(sequence) {
+		// A late sequence leaves skippedSeqs only once its run is cached, so one already released is still in
+		// skippedSeqs until then, and in lateInFlight from its release.
+		if !c.WasSkipped(sequence) || c.lateInFlight.contains(sequence) {
 			base.DebugfCtx(ctx, base.KeyCache, "  Ignoring duplicate of #%d", sequence)
 			return
 		} else {
@@ -867,13 +915,11 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 		// Out-of-order sequence received. The duplicate check above has confirmed it is still in skippedSeqs.
 		base.DebugfCtx(ctx, base.KeyCache, "  Received previously skipped out-of-order change (seq %d, expecting %d) doc %q / %q ", sequence, c.nextSequence, base.UD(change.DocID), change.RevID)
 
-		c._releaseEntry(change)
 		// The run holding it removes it from skipped once it is cached (see dispatchRun), so that lowSequence doesn't
-		// get incremented until results are available in cache.
-		//
-		// TODO: CBG-6120 - once runs are cached without c.lock, the sequence has left receivedSeqs but is still in
-		// skippedSeqs until its run removes it, so a duplicate arriving in that window passes WasSkipped and is released
-		// again. It must stay visible to the duplicate check until its run has removed it from skippedSeqs.
+		// get incremented until results are available in cache. Until then it is in lateInFlight, which keeps the
+		// duplicate check from releasing it again.
+		c.lateInFlight.add(sequence)
+		c._releaseEntry(change)
 	}
 }
 
