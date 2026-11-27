@@ -11,6 +11,7 @@ licenses/APL2.txt.
 package changecachetest
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -51,6 +53,7 @@ type fuzzCache interface {
 	GetMaxStableCachedForTest(t testing.TB, ctx context.Context) uint64
 	SkippedSeqsForTest(t testing.TB) *db.SkippedSequenceSkiplist
 	SequenceStateForTest(t testing.TB, ctx context.Context) (nextSequence, maxStable uint64, skipped []uint64)
+	WasSkipped(x uint64) bool
 	SetDispatchLimitsForTest(tb testing.TB, runSize int, capacity uint64)
 	SetDispatchWorkersForTest(tb testing.TB, workers int)
 	DispatchStateForTest(tb testing.TB) (numPending int, nextTicket uint64)
@@ -164,7 +167,11 @@ type fuzzHarness struct {
 	endCaches []string // each channel cache's contents after the end-state checks
 
 	skippedLock    sync.Mutex
-	skippedRemoved []uint64 // sequences that left the skipped list on arrival since the last reset, in order
+	skippedRemoved []fuzzRemoval // late sequences that left the skipped list since the last reset, as reported
+
+	advanceCandidates atomic.Pointer[[]uint64] // sequences an advance records the skipped state of; see observeWatermark
+	advanceLock       sync.Mutex
+	advances          []fuzzAdvance // watermark advances not yet checked; see checkAdvances
 
 	notifyLock    sync.Mutex
 	notifications []string        // each notification's channel names, sorted and comma-joined, in arrival order
@@ -228,17 +235,17 @@ func (h *fuzzHarness) start() {
 	h.channelCache = channelCache
 
 	cache := db.NewChangeCacheForTest(t)
-	require.NoError(t, cache.Init(ctx, h.env.dbContext, channelCache, &options, h.env.dbContext.MetadataKeys))
+	h.cache = cache
+	// The change cache publishes the watermark through this wrapper, so the harness sees every advance as it happens.
+	observed := db.NewWatermarkObservingChannelCacheForTest(t, channelCache, h.observeWatermark)
+	require.NoError(t, cache.Init(ctx, h.env.dbContext, observed, &options, h.env.dbContext.MetadataKeys))
 	// The dispatch workers read the hook and the limits without a lock, and only start in Start, so they are set here.
 	cache.SetRemoveSkippedHookForTest(t, h.recordSkippedRemoved)
 	// Tiny limits cut every release into many runs, and wrap tickets around the tracker, all the time.
 	cache.SetDispatchLimitsForTest(t, h.cfg.RunSize, uint64(h.cfg.TrackerCapacity))
-	// One worker caches runs in ticket order, which the late-log check relies on: it expects sequences to leave the
-	// skipped list in the order they were released.
-	// TODO: CBG-6120 - run cfg.Consumers workers, and check the removal order per run rather than across runs.
-	cache.SetDispatchWorkersForTest(t, 1)
+	cache.SetDispatchWorkersForTest(t, h.cfg.Consumers)
+	h.refreshAdvanceCandidates()
 	require.NoError(t, cache.Start(0))
-	h.cache = cache
 
 	if h.cfg.starChannel() {
 		h.createChannelCache(channels.UserStarChannel)
@@ -280,10 +287,15 @@ func (h *fuzzHarness) recordNotification(chans channels.Set) {
 
 // recordSkippedRemoved is the cache's hook for a sequence leaving the skipped list on arrival. It is called on a
 // dispatch worker, possibly several at once, so it only records, under skippedLock.
-func (h *fuzzHarness) recordSkippedRemoved(seq uint64) {
+// fuzzRemoval is a late sequence leaving the skipped list, and the ticket of the run that removed it.
+type fuzzRemoval struct {
+	ticket, seq uint64
+}
+
+func (h *fuzzHarness) recordSkippedRemoved(ticket, seq uint64) {
 	h.skippedLock.Lock()
 	defer h.skippedLock.Unlock()
-	h.skippedRemoved = append(h.skippedRemoved, seq)
+	h.skippedRemoved = append(h.skippedRemoved, fuzzRemoval{ticket: ticket, seq: seq})
 }
 
 func (h *fuzzHarness) resetSkippedRemoved() {
@@ -292,10 +304,15 @@ func (h *fuzzHarness) resetSkippedRemoved() {
 	h.skippedRemoved = nil
 }
 
-func (h *fuzzHarness) takeSkippedRemoved() []uint64 {
+// takeSkippedRemoved returns the removals reported since the last reset, in release order. Runs are released in ticket
+// order and a run removes its late sequences in release order, but workers report concurrently, so the reports
+// interleave across runs. A stable sort by ticket restores release order.
+func (h *fuzzHarness) takeSkippedRemoved() []fuzzRemoval {
 	h.skippedLock.Lock()
 	defer h.skippedLock.Unlock()
-	return slices.Clone(h.skippedRemoved)
+	removed := slices.Clone(h.skippedRemoved)
+	slices.SortStableFunc(removed, func(a, b fuzzRemoval) int { return cmp.Compare(a.ticket, b.ticket) })
+	return removed
 }
 
 func (h *fuzzHarness) channelID(name string) channels.ID {
@@ -651,6 +668,7 @@ func (h *fuzzHarness) deliver(ev *fuzzEvent) {
 	if ev.kind == eventDoc {
 		h.model.delivered[ev.rev.seq] = true
 	}
+	h.refreshAdvanceCandidates()
 
 	received := channels.NewFeedTimestampFromNow()
 	feed := ev.feed
@@ -1093,6 +1111,27 @@ func TestFuzzHarnessDeterministic(t *testing.T) {
 				second := runFuzzScript(t, env, script)
 				assert.Equal(t, first, second)
 				assert.NotEmpty(t, first.Notifications, "a seed script should cache something")
+			})
+		}
+	}
+}
+
+// TestFuzzWorkerCountMatches is T1: a script must leave the cache in the same state whether one dispatch worker caches
+// every run, in ticket order, or eight cache them concurrently. Each run's checks, including the per-advance T2, hold
+// in both; this compares the outcomes, so a difference that only order can make (an entry a cache ends up without, a
+// notification or feed entry lost or doubled) shows up even where no single check pins it.
+func TestFuzzWorkerCountMatches(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelWarn, base.KeyAll)
+	env := newFuzzEnv(t)
+	for name, seed := range fuzzSeeds() {
+		cfg, ops := decodeScript(seed)
+		for variant, limits := range map[string]fuzzConfig{"seedLimits": cfg, "unlimited": cfg.withLargestLimits()} {
+			t.Run(name+"/"+variant, func(t *testing.T) {
+				one, eight := limits, limits
+				one.Consumers, eight.Consumers = 1, 8
+				withOne := runFuzzScript(t, env, (&scriptBuilder{cfg: one, ops: ops}).Bytes())
+				withEight := runFuzzScript(t, env, (&scriptBuilder{cfg: eight, ops: ops}).Bytes())
+				assert.Equal(t, withOne, withEight)
 			})
 		}
 	}

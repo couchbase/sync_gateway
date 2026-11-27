@@ -511,20 +511,16 @@ func TestLateSequenceRemovedByItsRun(t *testing.T) {
 		{name: "runs of three", runSize: 3, capacity: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			// removedBy is the ticket of the run dispatching when each sequence left skippedSeqs. Both hooks run on
-			// the one worker, and the test reads the map only after WaitForDispatchForTest.
+			// removedBy is the ticket of the run that removed each sequence from skippedSeqs. The hook runs on the one
+			// worker, and the test reads the map only after WaitForDispatchForTest.
 			removedBy := map[uint64]uint64{}
-			var dispatching uint64
 			tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
 				c.SetDispatchLimitsForTest(t, test.runSize, test.capacity)
 				c.SetDispatchWorkersForTest(t, 1)
-				c.SetDispatchRunHookForTest(t, func(ticket uint64) {
-					dispatching = ticket
-				})
-				c.SetRemoveSkippedHookForTest(t, func(seq uint64) {
+				c.SetRemoveSkippedHookForTest(t, func(ticket, seq uint64) {
 					_, dup := removedBy[seq]
 					assert.False(t, dup, "%d left skippedSeqs twice", seq)
-					removedBy[seq] = dispatching
+					removedBy[seq] = ticket
 				})
 			})
 			c := tc.cache
@@ -713,7 +709,7 @@ func TestFlaggedSkippedEntryOrdering(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			removals := map[uint64]int{}
 			tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
-				c.SetRemoveSkippedHookForTest(t, func(seq uint64) {
+				c.SetRemoveSkippedHookForTest(t, func(_, seq uint64) {
 					removals[seq]++
 				})
 			})

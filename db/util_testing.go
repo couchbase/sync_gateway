@@ -1984,6 +1984,26 @@ func NewBypassChannelCacheForTest(_ testing.TB, queryHandler ChannelQueryHandler
 // The two cache implementations are exported under aliases because some test code has to name
 // the type rather than merely hold it: a type assertion, and a closure whose result type is the
 // concrete cache. An accessor cannot stand in for either.
+// watermarkObservingChannelCache passes everything through to its channel cache, and after each raise of the high
+// cache sequence calls observe with the result, on the goroutine that raised it.
+type watermarkObservingChannelCache struct {
+	ChannelCache
+	observe func(watermark uint64)
+}
+
+func (c *watermarkObservingChannelCache) updateHighCacheSequence(seq uint64) {
+	c.ChannelCache.updateHighCacheSequence(seq)
+	c.observe(c.ChannelCache.GetHighCacheSequence())
+}
+
+// NewWatermarkObservingChannelCacheForTest wraps a channel cache so that a test sees every watermark advance as it
+// happens: observe runs on the dispatch worker that published it, after the watermark is raised and before the
+// retired runs' changes are notified. Pass the result to the change cache's Init. observe runs without the change
+// cache's lock, possibly on several workers at once.
+func NewWatermarkObservingChannelCacheForTest(_ testing.TB, cache ChannelCache, observe func(watermark uint64)) ChannelCache {
+	return &watermarkObservingChannelCache{ChannelCache: cache, observe: observe}
+}
+
 type ChannelCacheImplForTest = channelCacheImpl
 type SingleChannelCacheImplForTest = singleChannelCacheImpl
 
@@ -2132,9 +2152,10 @@ func UnusedSeqChannelIDForTest() channels.ID {
 }
 
 // SetRemoveSkippedHookForTest installs a function called with each sequence that leaves the skipped list because it
-// arrived late. It runs on a dispatch worker, without the cache's lock, and several workers may call it at once.
+// arrived late, and the ticket of the run that removed it. A run removes its late sequences in release order, after
+// caching them. It runs on a dispatch worker, without the cache's lock, and several workers may call it at once.
 // Install it between Init and Start, as the workers read it without a lock.
-func (c *changeCache) SetRemoveSkippedHookForTest(_ testing.TB, hook func(seq uint64)) {
+func (c *changeCache) SetRemoveSkippedHookForTest(_ testing.TB, hook func(ticket, seq uint64)) {
 	c.removeSkippedHook = hook
 }
 

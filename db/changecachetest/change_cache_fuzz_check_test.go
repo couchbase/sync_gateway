@@ -11,6 +11,7 @@ licenses/APL2.txt.
 package changecachetest
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/couchbase/sync_gateway/db"
@@ -57,6 +58,7 @@ func (h *fuzzHarness) snapshots() map[string]*fuzzCacheSnapshot {
 // checkAfterOp checks the properties that hold after every op.
 func (h *fuzzHarness) checkAfterOp() {
 	h.t.Helper()
+	h.checkAdvances()
 	h.pinLateLogs()
 	next, stable, skipped := h.cache.SequenceStateForTest(h.t, h.env.ctx)
 	h.refreshStepEnd(next, skipped)
@@ -95,12 +97,79 @@ func (h *fuzzHarness) checkAfterOp() {
 	// its entry. Processed means below nextSequence and not skipped, whatever the stable sequence: a real changes
 	// feed reads up to the cache's high sequence and sends what is above the stable sequence with compound
 	// sequences, so it relies on everything processed being in the cache, not only what is stable.
+	h.checkProcessedCached("I1", next, func(seq uint64) bool { return slices.Contains(skipped, seq) }, snaps,
+		fmt.Sprintf("nextSequence %d, stable %d", next, stable))
+}
+
+// fuzzAdvance is what the harness records when the watermark advances: the watermark, which sequences were still
+// skipped, and every channel cache, all read on the worker that published it, straight after. Other workers carry on
+// caching meanwhile, so the caches can also hold entries above the watermark.
+type fuzzAdvance struct {
+	watermark uint64
+	skipped   map[uint64]bool // each advance candidate at or below the watermark, and whether it was skipped
+	snaps     map[string]*fuzzCacheSnapshot
+}
+
+// refreshAdvanceCandidates records the sequences of each document's newest delivered revision, which are the ones an
+// advance's check looks at. Call it after every change to what has been delivered. Workers load the list atomically,
+// which orders its contents before their reads; the model itself is never read off the harness goroutine.
+func (h *fuzzHarness) refreshAdvanceCandidates() {
+	var seqs []uint64
+	for docIndex := range h.model.revs {
+		if rev := h.model.highestDelivered(docIndex); rev != nil {
+			seqs = append(seqs, rev.seq)
+		}
+	}
+	h.advanceCandidates.Store(&seqs)
+}
+
+// observeWatermark records an advance of the watermark for checkAdvances, which checks it on the harness goroutine.
+// It runs on the dispatch worker that published the watermark, so it reads only what has its own lock. The skipped
+// list is read before the caches: a late sequence leaves it only after its run has cached it, so a sequence found not
+// skipped is already in every cache the snapshot then reads.
+func (h *fuzzHarness) observeWatermark(watermark uint64) {
+	adv := fuzzAdvance{watermark: watermark, skipped: map[uint64]bool{}}
+	for _, seq := range *h.advanceCandidates.Load() {
+		if seq <= watermark {
+			adv.skipped[seq] = h.cache.WasSkipped(seq)
+		}
+	}
+	adv.snaps = h.snapshots()
+	h.advanceLock.Lock()
+	defer h.advanceLock.Unlock()
+	h.advances = append(h.advances, adv)
+}
+
+// checkAdvances is T2: I1 as it stood at every watermark advance since the last check, rather than only once the
+// cache has gone quiet. A changes feed reads up to the watermark as soon as it moves, so everything processed at or
+// below it must be in the caches at that moment, while other runs are still being cached. Processed here means at or
+// below the watermark and not skipped.
+func (h *fuzzHarness) checkAdvances() {
+	h.t.Helper()
+	h.advanceLock.Lock()
+	advances := h.advances
+	h.advances = nil
+	h.advanceLock.Unlock()
+	for _, adv := range advances {
+		h.checkProcessedCached("T2", adv.watermark+1, func(seq uint64) bool {
+			skipped, recorded := adv.skipped[seq]
+			// A sequence the advance didn't record was delivered later, and says nothing about this advance.
+			return skipped || !recorded
+		}, adv.snaps, fmt.Sprintf("as the watermark advanced to %d", adv.watermark))
+	}
+}
+
+// checkProcessedCached checks that every document's newest delivered revision below bound that isSkipped doesn't
+// report is held by every channel cache in snaps that covers it. prop names the property for failure messages, and
+// state describes the cache's position.
+func (h *fuzzHarness) checkProcessedCached(prop string, bound uint64, isSkipped func(seq uint64) bool, snaps map[string]*fuzzCacheSnapshot, state string) {
+	h.t.Helper()
 	for docIndex := range h.model.revs {
 		rev := h.model.highestDelivered(docIndex)
 		// A newest revision that is not cached yet (pending or skipped) says nothing about the cache, and neither
 		// does one the cache gave up on. Older delivered revisions are not checked because the newest may already
 		// have superseded them.
-		if rev == nil || h.model.abandoned[rev.seq] || rev.seq >= next || slices.Contains(skipped, rev.seq) {
+		if rev == nil || h.model.abandoned[rev.seq] || rev.seq >= bound || isSkipped(rev.seq) {
 			continue
 		}
 		for _, name := range rev.entriesPutBy() {
@@ -117,12 +186,12 @@ func (h *fuzzHarness) checkAfterOp() {
 				// The cache backfilled this channel from the bucket after the document was rewritten, so it holds the
 				// state of a later write, which the cache has not necessarily been sent yet.
 				if !h.model.isLaterState(rev, name, got) {
-					h.failf("I1: channel %s holds %s for %s, which is neither %s (delivered and processed) nor the state of any later write\ncache: %s",
-						name, describeEntry(got), rev.docID, want, snap)
+					h.failf("%s: channel %s holds %s for %s, which is neither %s (delivered and processed) nor the state of any later write (%s)\ncache: %s",
+						prop, name, describeEntry(got), rev.docID, want, state, snap)
 				}
 			default:
-				h.failf("I1: channel %s (validFrom %d) holds %s for %s, want %s (delivered and processed, nextSequence %d, stable %d)\ncache: %s",
-					name, snap.validFrom, describeEntry(got), rev.docID, want, next, stable, snap)
+				h.failf("%s: channel %s (validFrom %d) holds %s for %s, want %s (delivered and processed, %s)\ncache: %s",
+					prop, name, snap.validFrom, describeEntry(got), rev.docID, want, state, snap)
 			}
 		}
 	}
@@ -220,21 +289,22 @@ func (h *fuzzHarness) lateLog(name string) []uint64 {
 //   - the event's own unused sequences add nothing.
 //
 // The cache processes an event's unused sequences, then the replayed sequences in ascending order, then the own
-// sequence, so the reported order must follow that.
-func (h *fuzzHarness) lateAdds(ev *fuzzEvent, arrived []uint64) map[string][]uint64 {
-	added := map[string][]uint64{}
+// sequence, so the release order (see takeSkippedRemoved) must follow that.
+func (h *fuzzHarness) lateAdds(ev *fuzzEvent, arrived []fuzzRemoval) map[string][]fuzzRemoval {
+	added := map[string][]fuzzRemoval{}
 	if ev.kind != eventDoc {
 		// Only the event's own sequence can arrive: a range is released without going through the skipped removal.
-		for _, seq := range arrived {
-			if seq < ev.fromSeq || seq > ev.toSeq {
-				h.failf("late log: delivering %s reported sequence %d leaving the skipped list, which it does not carry", ev.docID, seq)
+		for _, r := range arrived {
+			if r.seq < ev.fromSeq || r.seq > ev.toSeq {
+				h.failf("late log: delivering %s reported sequence %d leaving the skipped list, which it does not carry", ev.docID, r.seq)
 			}
 		}
 		return added
 	}
 	rev := ev.rev
 	lastRank, lastSeq := 0, uint64(0)
-	for _, seq := range arrived {
+	for _, r := range arrived {
+		seq := r.seq
 		var names []string
 		rank := 1
 		switch {
@@ -254,11 +324,80 @@ func (h *fuzzHarness) lateAdds(ev *fuzzEvent, arrived []uint64) map[string][]uin
 		lastRank, lastSeq = rank, seq
 		for _, name := range names {
 			if _, ok := h.pinned[name]; ok {
-				added[name] = append(added[name], seq)
+				added[name] = append(added[name], r)
 			}
 		}
 	}
 	return added
+}
+
+// applyLateAdds applies one delivery's late adds to a channel's late log model, and returns the new model.
+//
+// Runs are cached concurrently, so adds from different runs can land in the log in either order; only the adds of one
+// run land in release order. Which entries the purge keeps doesn't depend on that order, though: a new entry has no
+// listener yet, and the purge drops from the front by listeners and length alone. So the purge is run on the adds by
+// position, which says how many survive, and they are the last that many to land: the tail of the cache's log. That
+// tail is accepted if some interleaving of the runs could have ended with it: each run's entries in it appear in run
+// order and are the last of that run's adds. With one worker, runs land in ticket order and this is the exact check.
+func (h *fuzzHarness) applyLateAdds(ev *fuzzEvent, name string, log []fuzzLateEntry, adds []fuzzRemoval) []fuzzLateEntry {
+	h.t.Helper()
+	type slot struct {
+		entry fuzzLateEntry
+		isAdd bool
+	}
+	model := make([]slot, 0, len(log)+len(adds))
+	for _, e := range log {
+		model = append(model, slot{entry: e})
+	}
+	for range adds {
+		model = append(model, slot{isAdd: true})
+		for len(model) > 1 && (model[0].entry.listeners == 0 || len(model) > h.cfg.ChannelMaxLen) {
+			model = model[1:]
+		}
+	}
+	kept := 0
+	for _, s := range model {
+		if s.isAdd {
+			kept++
+		}
+	}
+
+	actual := h.lateLog(name)
+	if len(actual) < kept {
+		h.failf("late log: after delivering %s (late adds %v), channel %s's late log %v is shorter than the %d adds the purge keeps", ev.rev, adds, name, actual, kept)
+	}
+	tail := actual[len(actual)-kept:]
+	runs := map[uint64][]uint64{}
+	runOf := map[uint64]uint64{}
+	for _, a := range adds {
+		runs[a.ticket] = append(runs[a.ticket], a.seq)
+		runOf[a.seq] = a.ticket
+	}
+	inTail := map[uint64][]uint64{}
+	for _, seq := range tail {
+		ticket, ok := runOf[seq]
+		if !ok || slices.Contains(inTail[ticket], seq) {
+			h.failf("late log: after delivering %s (late adds %v), channel %s's late log ends %v, which holds %d once too often or was never added", ev.rev, adds, name, tail, seq)
+		}
+		inTail[ticket] = append(inTail[ticket], seq)
+	}
+	for ticket, seqs := range inTail {
+		run := runs[ticket]
+		if !slices.Equal(seqs, run[len(run)-len(seqs):]) {
+			h.failf("late log: after delivering %s (late adds %v), channel %s's late log ends %v: run %d's entries %v are not the last of its adds %v in order", ev.rev, adds, name, tail, ticket, seqs, run)
+		}
+	}
+
+	next := make([]fuzzLateEntry, 0, len(model))
+	for _, s := range model {
+		if !s.isAdd {
+			next = append(next, s.entry)
+		}
+	}
+	for _, seq := range tail {
+		next = append(next, fuzzLateEntry{seq: seq})
+	}
+	return next
 }
 
 // checkLateLog applies a delivery's late adds to the model of each late log, with the cache's own purge rule, and
@@ -270,15 +409,8 @@ func (h *fuzzHarness) checkLateLog(ev *fuzzEvent) {
 	h.t.Helper()
 	arrived := h.takeSkippedRemoved()
 	added := h.lateAdds(ev, arrived)
-	for name, seqs := range added {
-		log := h.lateModel[name]
-		for _, seq := range seqs {
-			log = append(log, fuzzLateEntry{seq: seq})
-			for len(log) > 1 && (log[0].listeners == 0 || len(log) > h.cfg.ChannelMaxLen) {
-				log = log[1:]
-			}
-		}
-		h.lateModel[name] = log
+	for name, adds := range added {
+		h.lateModel[name] = h.applyLateAdds(ev, name, h.lateModel[name], adds)
 	}
 	for _, name := range allChannelNames {
 		model, ok := h.lateModel[name]

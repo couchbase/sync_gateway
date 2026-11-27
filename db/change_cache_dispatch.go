@@ -363,6 +363,8 @@ func (c *changeCache) dispatchRun(ctx context.Context, run dispatchRun, scratch 
 		}
 		if err := c.RemoveSkipped(change.Sequence); err != nil {
 			base.DebugfCtx(ctx, base.KeyCache, "Error removing skipped sequence: #%d from cache: %v", change.Sequence, err)
+		} else if c.removeSkippedHook != nil {
+			c.removeSkippedHook(run.ticket, change.Sequence)
 		}
 		c.lateInFlight.remove(change.Sequence)
 	}

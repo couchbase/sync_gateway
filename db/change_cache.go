@@ -77,7 +77,7 @@ type changeCache struct {
 	started               base.AtomicBool               // Set by the Start method
 	stopped               base.AtomicBool               // Set by the Stop method
 	skippedSeqs           *SkippedSequenceSkiplist      // Skipped sequences still pending on the DCP caching feed
-	removeSkippedHook     func(seq uint64)              // Called with each sequence that leaves skippedSeqs on arrival, so tests can observe late arrivals. Called on a dispatch worker, without the lock; set before Start.
+	removeSkippedHook     func(ticket, seq uint64)      // Called with each late sequence its run removes from skippedSeqs, and the run's ticket, so tests can observe late arrivals. Called on a dispatch worker, without the lock; set before Start.
 	dispatchRunHook       func(ticket uint64)           // Called by a dispatch worker as it starts each run, so tests can hold a worker. Set before Start.
 	released              []*LogEntry                   // Entries released by ordering, in release order, waiting to be cut into runs by _dispatchReleased. Guarded by the lock; empty between holds.
 	releasedHead          int                           // Index in released of the first entry not yet cut into a run. Guarded by the lock.
@@ -1117,9 +1117,6 @@ func (c *changeCache) RemoveSkipped(x uint64) error {
 	}
 	if numSkipped == 0 {
 		c.db.BroadcastSlowMode.CompareAndSwap(true, false)
-	}
-	if c.removeSkippedHook != nil {
-		c.removeSkippedHook(x)
 	}
 	return nil
 }
