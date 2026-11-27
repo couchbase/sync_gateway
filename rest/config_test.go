@@ -475,6 +475,102 @@ func TestMaxRunsInFlightRuntimeConfig(t *testing.T) {
 	}
 }
 
+// TestConfigValidationDispatchWorkers checks that cache.channel_cache.dispatch_workers reaches the cache options in EE,
+// rejects a value below 1 there, and is ignored with the default used in CE.
+func TestConfigValidationDispatchWorkers(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string // the database config
+		// Expected outcome per edition: either an error containing errEE, or the resolved worker count.
+		errEE          string
+		wantEE, wantCE int
+	}{
+		{name: "no cache config", config: `{}`, wantEE: db.DefaultDispatchWorkers, wantCE: db.DefaultDispatchWorkers},
+		{name: "unset", config: `{"cache": {"channel_cache": {}}}`, wantEE: db.DefaultDispatchWorkers, wantCE: db.DefaultDispatchWorkers},
+		{name: "one", config: `{"cache": {"channel_cache": {"dispatch_workers": 1}}}`, wantEE: 1, wantCE: db.DefaultDispatchWorkers},
+		{name: "more than the default", config: `{"cache": {"channel_cache": {"dispatch_workers": 32}}}`, wantEE: 32, wantCE: db.DefaultDispatchWorkers},
+		{
+			name:   "zero",
+			config: `{"cache": {"channel_cache": {"dispatch_workers": 0}}}`,
+			errEE:  "minimum value for cache.channel_cache.dispatch_workers is: 1",
+			wantCE: db.DefaultDispatchWorkers,
+		},
+		{
+			name:   "negative",
+			config: `{"cache": {"channel_cache": {"dispatch_workers": -1}}}`,
+			errEE:  "minimum value for cache.channel_cache.dispatch_workers is: 1",
+			wantCE: db.DefaultDispatchWorkers,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := base.TestCtx(t)
+			wantErr, want := "", test.wantCE
+			if base.IsEnterpriseEdition() {
+				wantErr, want = test.errEE, test.wantEE
+			}
+
+			var dbConfig DbConfig
+			require.NoError(t, base.JSONUnmarshal([]byte(test.config), &dbConfig))
+			err := SetupAndValidateDatabases(ctx, DbConfigMap{"db": &dbConfig})
+			if wantErr != "" {
+				require.ErrorContains(t, err, wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			sc := NewServerContext(ctx, &StartupConfig{}, false)
+			defer sc.Close(ctx)
+			opts, err := dbcOptionsFromConfig(ctx, sc, &dbConfig, "db")
+			require.NoError(t, err)
+			assert.Equal(t, want, opts.CacheOptions.DispatchWorkers)
+		})
+	}
+}
+
+// TestDispatchWorkersRuntimeConfig checks that _config?include_runtime=true reports the dispatch_workers the database
+// is using, including the default when it is unset.
+func TestDispatchWorkersRuntimeConfig(t *testing.T) {
+	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+	defer rt.Close()
+
+	tests := []struct {
+		name            string
+		dispatchWorkers *int
+		wantEE, wantCE  int
+	}{
+		{name: "unset reports the default", wantEE: db.DefaultDispatchWorkers, wantCE: db.DefaultDispatchWorkers},
+		{name: "explicit value", dispatchWorkers: new(16), wantEE: 16, wantCE: db.DefaultDispatchWorkers},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			want := test.wantCE
+			if base.IsEnterpriseEdition() {
+				want = test.wantEE
+			}
+
+			dbConfig := rt.NewDbConfig()
+			dbConfig.CacheConfig = &CacheConfig{
+				ChannelCacheConfig: &ChannelCacheConfig{DispatchWorkers: test.dispatchWorkers},
+			}
+			RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
+			defer func() {
+				RequireStatus(t, rt.SendAdminRequest(http.MethodDelete, "/db/", ""), http.StatusOK)
+			}()
+
+			resp := rt.SendAdminRequest(http.MethodGet, "/db/_config?include_runtime=true", "")
+			RequireStatus(t, resp, http.StatusOK)
+			var cfg DbConfig
+			require.NoError(t, base.JSONUnmarshal(resp.BodyBytes(), &cfg))
+			require.NotNil(t, cfg.CacheConfig)
+			require.NotNil(t, cfg.CacheConfig.ChannelCacheConfig)
+			require.NotNil(t, cfg.CacheConfig.ChannelCacheConfig.DispatchWorkers)
+			assert.Equal(t, want, *cfg.CacheConfig.ChannelCacheConfig.DispatchWorkers)
+		})
+	}
+}
+
 func TestConfigValidationImport(t *testing.T) {
 	ctx := base.TestCtx(t)
 	jsonConfig := `{"databases": {"db": {"enable_shared_bucket_access":true, "import_docs": true, "import_partitions": 32}}}`
