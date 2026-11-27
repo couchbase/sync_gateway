@@ -187,6 +187,7 @@ func DefaultDbConfig(sc *StartupConfig) *DbConfig {
 				MaxLength:            new(db.DefaultChannelCacheMaxLength),
 				MinLength:            new(db.DefaultChannelCacheMinLength),
 				ExpirySeconds:        new(int(db.DefaultChannelCacheAge.Seconds())),
+				DispatchWorkers:      new(db.DefaultDispatchWorkers),
 			},
 		},
 		StartOffline:          new(false),

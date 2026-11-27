@@ -1073,6 +1073,14 @@ Database:
                 When the cache size, determined by `max_number` returns to a value lower than the percentage of it set here, the cache eviction process is stopped.
               type: integer
               default: 60
+            dispatch_workers:
+              description: |-
+                The number of workers adding batches of sequences to the channel caches.
+
+                **This is an Enterprise Edition feature only**
+              type: integer
+              default: 8
+              minimum: 1
             expiry_seconds:
               description: The amount of time (in seconds) to keep entries in the cache beyond the minimum retained.
               type: integer
