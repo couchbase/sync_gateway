@@ -447,8 +447,12 @@ func TestCutRuns(t *testing.T) {
 			if test.nextSequence != 0 {
 				nextSequence = test.nextSequence
 			}
+			// _cutRun reads the tracker only to time the head run, so any tracker will do.
+			tracker, err := dispatchtracker.NewForTest(1024)
+			require.NoError(t, err)
 			c := &changeCache{
 				runSize:      test.runSize,
+				tracker:      tracker,
 				nextTicket:   firstTicket,
 				nextSequence: nextSequence,
 				released:     test.released,
@@ -802,6 +806,18 @@ func requireClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	}, 10*time.Second, time.Millisecond, msg)
 }
 
+// requireAdmissionWaits waits until n waits for tracker room have started and the hold that started the last one is in
+// admitCond.Wait. admitWaiters alone isn't enough, as it is raised before the wait is counted and logged; but a hold
+// keeps c.lock until it is in Wait, so a count read under the lock is complete, logging included.
+func requireAdmissionWaits(t *testing.T, c *changeCache, n int64, msg string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		c.lock.RLock()
+		defer c.lock.RUnlock()
+		return c.db.DbStats.Cache().DispatchAdmissionWaits.Value() == n
+	}, 10*time.Second, time.Millisecond, msg)
+}
+
 // TestDispatchWaitsForTrackerRoom covers the capacity wait. A hold whose release needs more runs than the tracker has
 // room for waits, with the lock released, until a worker retires a run, and returns only once it has cut every run.
 // A lost wake-up would leave the hold waiting with room free, which the test would see as a hang.
@@ -874,4 +890,119 @@ func TestDispatchStopWhileWaiting(t *testing.T) {
 
 	close(hold)
 	requireClosed(t, stopDone, "Stop must return once the worker finishes its run")
+}
+
+// TestDispatchStats covers the dispatch stats with the head run held and a hold waiting for tracker room, and after
+// it is released. The gauges must show the held-up work and return to zero once it is cached, and a wait must count
+// once however often the hold is woken while there is still no room.
+func TestDispatchStats(t *testing.T) {
+	hold := make(chan struct{})
+	tc := heldDispatchCache(t, hold)
+	c := tc.cache
+	stats := c.db.DbStats.Cache()
+	readStats := func() {
+		c.updateStats(tc.ctx)
+	}
+
+	readStats()
+	assert.Zero(t, stats.DispatchRunsInFlight.Value(), "runs in flight before any release")
+	assert.Zero(t, stats.DispatchHeadAge.Value(), "head age with nothing in flight")
+	assert.Zero(t, stats.DispatchAdmissionWaits.Value(), "admission waits before any release")
+
+	holdDone := make(chan struct{})
+	go func() {
+		defer close(holdDone)
+		c.processEntry(tc.ctx, tc.docEntry(1))
+	}()
+	requireAdmissionWaits(t, c, 1, "the hold must wait for room")
+	require.Eventually(t, func() bool { return stats.DispatchWorkersBusy.Value() == 1 }, 10*time.Second, time.Millisecond,
+		"the worker must be held on the first run")
+
+	readStats()
+	assert.Equal(t, int64(2), stats.DispatchRunsInFlight.Value(), "runs in flight fill the tracker")
+	assert.Equal(t, int64(1), stats.DispatchQueueDepth.Value(), "the second run waits for the held worker")
+	assert.Equal(t, int64(4), stats.DispatchWatermarkLag.Value(), "1-4 released, none cached")
+	// Polled rather than read once: a coarse clock can give the same reading at the cut and at the first read.
+	var firstAge int64
+	require.Eventually(t, func() bool {
+		readStats()
+		firstAge = stats.DispatchHeadAge.Value()
+		return firstAge > 0
+	}, 10*time.Second, time.Millisecond, "the held head run must have an age")
+	require.Eventually(t, func() bool {
+		readStats()
+		return stats.DispatchHeadAge.Value() > firstAge
+	}, 10*time.Second, time.Millisecond, "the head age must grow while the head run is held")
+	assert.Equal(t, int64(1), stats.DispatchAdmissionWaits.Value(), "one hold waiting")
+	assert.Zero(t, stats.DispatchAdmissionWaitTime.Value(), "a wait's time is recorded when it ends")
+
+	// Wake the hold while there is still no room: it goes back to waiting, which is still the same wait.
+	for range 10 {
+		c.wakeAdmitWaiters()
+	}
+	assert.Never(t, func() bool { return stats.DispatchAdmissionWaits.Value() != 1 }, 100*time.Millisecond, time.Millisecond,
+		"a hold woken without room must not count another wait")
+
+	close(hold)
+	requireClosed(t, holdDone, "the hold must finish once runs retire")
+	c.WaitForDispatchForTest(t)
+
+	readStats()
+	assert.Zero(t, stats.DispatchRunsInFlight.Value(), "runs in flight once cached")
+	assert.Zero(t, stats.DispatchQueueDepth.Value(), "queue depth once cached")
+	assert.Zero(t, stats.DispatchWatermarkLag.Value(), "watermark lag once cached")
+	assert.Zero(t, stats.DispatchHeadAge.Value(), "head age once cached")
+	assert.Zero(t, stats.DispatchWorkersBusy.Value(), "busy workers once cached")
+	assert.GreaterOrEqual(t, stats.DispatchAdmissionWaits.Value(), int64(1), "the hold can wait again for the last run")
+	assert.Positive(t, stats.DispatchAdmissionWaitTime.Value(), "time spent waiting")
+}
+
+// TestDispatchBackpressureLogs covers logging a spell of waiting for tracker room: once when it starts, not again for
+// a second hold waiting in the same spell, and once when it ends after the quiet period.
+func TestDispatchBackpressureLogs(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyCache)
+	hold := make(chan struct{})
+	tc := heldDispatchCache(t, hold)
+	c := tc.cache
+	func() {
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		c.backpressure.quietPeriod = time.Millisecond
+	}()
+	const startMsg = "Change cache waiting for room to cache sequences"
+	const endMsg = "Change cache no longer waiting for room to cache sequences"
+
+	holdDone := make(chan struct{})
+	base.AssertLogContains(t, startMsg, func() {
+		go func() {
+			defer close(holdDone)
+			c.processEntry(tc.ctx, tc.docEntry(1))
+		}()
+		requireAdmissionWaits(t, c, 1, "the first hold must wait for tracker room")
+	})
+
+	// Sequence 5 is released behind 3 and 4, which the first hold hasn't cut, so its hold waits too.
+	secondDone := make(chan struct{})
+	base.AssertLogNotContains(t, startMsg, func() {
+		go func() {
+			defer close(secondDone)
+			c.processEntry(tc.ctx, tc.docEntry(5))
+		}()
+		requireAdmissionWaits(t, c, 2, "the second hold must wait for tracker room")
+	})
+
+	// The spell ends at the first hold after the quiet period that doesn't wait. That can be the background task
+	// releasing pending sequences, at any point after the waits end, so the capture starts before they do.
+	base.AssertLogContains(t, endMsg, func() {
+		close(hold)
+		requireClosed(t, holdDone, "the first hold must finish once runs retire")
+		requireClosed(t, secondDone, "the second hold must finish once runs retire")
+		c.WaitForDispatchForTest(t)
+		time.Sleep(10 * time.Millisecond)
+		c.processEntry(tc.ctx, tc.docEntry(6))
+	})
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	assert.True(t, c.backpressure.since.IsZero(), "the spell is over")
+	assert.Zero(t, c.backpressure.waits, "the next spell counts from zero")
 }
