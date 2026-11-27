@@ -90,6 +90,8 @@ type changeCache struct {
 	admitWaiters          atomic.Int32                  // Ordering holds waiting on admitCond. Raised under the lock before checking the tracker; see _waitForRoom.
 	lateInFlight          lateInFlight                  // Late sequences released but not yet removed from skippedSeqs by their run.
 	runsDispatched        atomic.Uint64                 // Runs a dispatch worker has finished, retire included.
+	headSince             atomic.Int64                  // When the tracker's head run became the oldest in flight, as nanoseconds since initTime; see headAge.
+	backpressure          dispatchBackpressure          // The current spell of waiting for tracker room, for logging. Guarded by the lock.
 	lock                  sync.RWMutex                  // Coordinates access to struct fields
 	options               CacheOptions                  // Cache config
 	terminator            chan bool                     // Signal termination of background goroutines
@@ -126,6 +128,7 @@ func (c *changeCache) updateStats(ctx context.Context) {
 	c.db.DbStats.Cache().NumCurrentSeqsSkipped.Set(skippedSequenceListStats.NumCurrentSkippedSequencesStat)
 	c.db.DbStats.Cache().NumSkippedSeqs.Set(skippedSequenceListStats.NumCumulativeSkippedSequencesStat)
 	c.db.DbStats.Cache().SkippedSequenceSkiplistNodes.Set(skippedSequenceListStats.ListLengthStat)
+	c._updateDispatchStats()
 }
 
 type LogEntry = channels.LogEntry
@@ -224,6 +227,7 @@ func (c *changeCache) Init(ctx context.Context, dbContext *DatabaseContext, chan
 	if c.options.DispatchWorkers <= 0 {
 		c.options.DispatchWorkers = DefaultDispatchWorkers
 	}
+	c.backpressure.quietPeriod = dispatchBackpressureQuietPeriod
 
 	base.InfofCtx(ctx, base.KeyCache, "Initializing changes cache for %s with options %+v", base.UD(c.db.Name), c.options)
 
@@ -264,6 +268,7 @@ func (c *changeCache) Start(initialSequence uint64) error {
 
 	// Started only now, so no worker runs before the initial sequence is set.
 	c.startDispatchWorkers()
+	base.InfofCtx(c.logCtx, base.KeyCache, "Change cache caching with %d dispatch workers and room for %d runs in flight", c.options.DispatchWorkers, c.tracker.Capacity())
 
 	return nil
 }
