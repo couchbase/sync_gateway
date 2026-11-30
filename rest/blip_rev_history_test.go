@@ -101,10 +101,9 @@ func TestBlipPullRevHistoryAfterChange(t *testing.T) {
 
 							newClient := func(username string) *BlipTesterClient {
 								client := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{
-									Username:        username,
-									ClientDeltas:    deltas,
-									SendRevocations: true, // removals of live docs only go to clients that ask for revocations
-									SourceID:        username + "Source",
+									Username:     username,
+									ClientDeltas: deltas,
+									SourceID:     username + "Source",
 								})
 								t.Cleanup(client.Close)
 								return client
