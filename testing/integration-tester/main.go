@@ -648,7 +648,7 @@ func runIntegrationTestsParallel(sigCtx context.Context, edition Edition, flags 
 			}
 
 			// Collect server diagnostics before the cluster is deallocated.
-			if cbcollectAlways || filesContainsAny([]string{results[i].logFile}, cbcollectTriggers...) {
+			if cbcollectAlways || needsCbcollect(results[i]) {
 				if err := collectLogs(p.shortName(), clusterID, "cbcollect_"+p.fileName()+".zip"); err != nil {
 					nonFatal.add(fmt.Errorf("cbcollect for %s: %w", p, err))
 				}
@@ -978,12 +978,28 @@ func firstLevel(run string, start, levelEnd, end int) string {
 	return run[start:end]
 }
 
-// cbcollectTriggers are log substrings that point to a Couchbase Server problem worth a cbcollect.
+// cbcollectTriggers point to a Couchbase Server problem when a failed test prints them.
+// Some passing tests produce them on purpose, so only failure output is checked.
 var cbcollectTriggers = []string{
 	"server logs for details",
 	"Timed out after 1m0s waiting for a bucket to become available",
 	"Couldn't create test bucket",
-	"couldn't reload database: unambiguous timeout",
+	"unambiguous timeout",
+	"RetryLoop for Waiting for no indexes on the bucket giving up",
+	// Integration tests usually hang on a Couchbase Server operation that never completes.
+	"panic: test timed out after",
+}
+
+// needsCbcollect returns true if a failed test in the package printed a Couchbase Server problem.
+func needsCbcollect(r result) bool {
+	if !r.failed || r.xmlFile == "" {
+		return false
+	}
+	found, err := failuresContainAny(r.xmlFile, cbcollectTriggers...)
+	if err != nil {
+		nonFatal.add(fmt.Errorf("check failures in %q: %w", r.xmlFile, err))
+	}
+	return found
 }
 
 // filesContainsAny returns true if any of the given substrings appear in any of the files.
