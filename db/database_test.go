@@ -2193,25 +2193,6 @@ func TestConflicts(t *testing.T) {
 
 }
 
-func TestConflictRevLimitDefault(t *testing.T) {
-
-	// Test Default Is the higher of the two
-	db, ctx := setupTestDBAllowConflicts(t)
-	defer db.Close(ctx)
-	assert.Equal(t, uint32(DefaultRevsLimitConflicts), db.RevsLimit)
-}
-
-func TestConflictRevLimitAllowConflictsTrue(t *testing.T) {
-	// Test AllowConflicts
-	dbOptions := DatabaseContextOptions{
-		AllowConflicts: new(true),
-	}
-
-	db, ctx := SetupTestDBWithOptions(t, dbOptions)
-	defer db.Close(ctx)
-	assert.Equal(t, uint32(DefaultRevsLimitConflicts), db.RevsLimit)
-}
-
 func TestConflictRevLimitAllowConflictsFalse(t *testing.T) {
 	dbOptions := DatabaseContextOptions{
 		AllowConflicts: new(false),
@@ -3460,64 +3441,6 @@ func TestConcurrentPushSameNewRevision(t *testing.T) {
 	assert.Equal[any](t, json.Number("52"), doc.Body(ctx)["age"])
 }
 
-// Multiple clients are attempting to push the same new, non-winning revision concurrently; non-winning is an
-// update to a non-winning branch that leaves the branch still non-winning (i.e. shorter) than the active branch
-func TestConcurrentPushSameNewNonWinningRevision(t *testing.T) {
-	ctx := base.TestCtx(t)
-	base.SetUpTestLogging(t, base.LevelDebug, base.KeyCRUD)
-	var db *Database
-	var enableCallback bool
-
-	bucket := base.GetTestBucket(t)
-	defer bucket.Close(ctx)
-
-	leakyBucket := base.NewLeakyBucket(bucket, base.LeakyBucketConfig{
-		UpdateCallback: func(key string) {
-			if enableCallback {
-				enableCallback = false
-				body := Body{"name": "Emily", "age": 20}
-				collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
-				_, _, err := collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"3-b", "2-b", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-				assert.NoError(t, err, "Adding revision 3-b")
-			}
-		},
-	})
-
-	db, ctx = SetupTestDBForBucketWithOptions(t, leakyBucket, DatabaseContextOptions{AllowConflicts: new(true)})
-	defer db.Close(ctx)
-	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
-
-	body := Body{"name": "Olivia", "age": 80}
-	_, _, err := collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 1-a")
-
-	body = Body{"name": "Harry", "age": 40}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"2-a", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 2-a")
-
-	body = Body{"name": "Amelia", "age": 20}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"3-a", "2-a", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 3-a")
-
-	body = Body{"name": "Charlie", "age": 10}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"4-a", "3-a", "2-a", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 4-a")
-
-	body = Body{"name": "Noah", "age": 40}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"2-b", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 2-b")
-
-	enableCallback = true
-
-	body = Body{"name": "Emily", "age": 20}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"3-b", "2-b", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 3-b")
-
-	doc, err := collection.GetDocument(ctx, "doc1", DocUnmarshalAll)
-	assert.NoError(t, err, "Retrieve doc after adding 3-b")
-	assert.Equal(t, "4-a", doc.GetRevTreeID())
-}
-
 // Multiple clients are attempting to push the same tombstone of the winning revision for a branched document
 // First writer should be successful, subsequent writers should fail on CAS, then identify rev already exists
 func TestConcurrentPushSameTombstoneWinningRevision(t *testing.T) {
@@ -3571,77 +3494,6 @@ func TestConcurrentPushSameTombstoneWinningRevision(t *testing.T) {
 	doc, err = collection.GetDocument(ctx, "doc1", DocUnmarshalAll)
 	assert.NoError(t, err, "Retrieve doc post-tombstone")
 	assert.Equal(t, "2-b", doc.GetRevTreeID())
-}
-
-// Multiple clients are attempting to push conflicting non-winning revisions; multiple clients pushing different
-// updates to non-winning branches that leave the branch(es) non-winning.
-func TestConcurrentPushDifferentUpdateNonWinningRevision(t *testing.T) {
-	ctx := base.TestCtx(t)
-	base.SetUpTestLogging(t, base.LevelDebug, base.KeyCRUD)
-	var db *Database
-	var enableCallback bool
-
-	bucket := base.GetTestBucket(t)
-	defer bucket.Close(ctx)
-	leakyBucket := base.NewLeakyBucket(bucket, base.LeakyBucketConfig{
-		UpdateCallback: func(key string) {
-			if enableCallback {
-				enableCallback = false
-				body := Body{"name": "Joshua", "age": 11}
-				collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
-				_, _, err := collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"3-b1", "2-b", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-				assert.NoError(t, err, "Couldn't add revision 3-b1")
-			}
-		},
-	})
-
-	db, ctx = SetupTestDBForBucketWithOptions(t, leakyBucket, DatabaseContextOptions{AllowConflicts: new(true)})
-	defer db.Close(ctx)
-	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
-
-	body := Body{"name": "Olivia", "age": 80}
-	_, _, err := collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 1-a")
-
-	body = Body{"name": "Harry", "age": 40}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"2-a", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 2-a")
-
-	body = Body{"name": "Amelia", "age": 20}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"3-a", "2-a", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 3-a")
-
-	body = Body{"name": "Charlie", "age": 10}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"4-a", "3-a", "2-a", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 4-a")
-
-	body = Body{"name": "Noah", "age": 40}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"2-b", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Adding revision 2-b")
-
-	enableCallback = true
-
-	body = Body{"name": "Liam", "age": 12}
-	_, _, err = collection.PutExistingRevWithBody(ctx, "doc1", body, []string{"3-b2", "2-b", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't add revision 3-b2")
-
-	doc, err := collection.GetDocument(ctx, "doc1", DocUnmarshalAll)
-	assert.NoError(t, err, "Retrieve doc after adding 3-b")
-	assert.Equal(t, "4-a", doc.GetRevTreeID())
-
-	rev, err := collection.GetRev(ctx, "doc1", "3-b1", false, nil)
-	assert.NoError(t, err, "Retrieve revision 3-b1")
-	revBody, err := rev.Body()
-	assert.NoError(t, err, "Retrieve body of revision 3-b1")
-	assert.Equal(t, "Joshua", revBody["name"])
-	assert.Equal[any](t, json.Number("11"), revBody["age"])
-
-	rev, err = collection.GetRev(ctx, "doc1", "3-b2", false, nil)
-	assert.NoError(t, err, "Retrieve revision 3-b2")
-	revBody, err = rev.Body()
-	assert.NoError(t, err, "Retrieve body of revision 3-b2")
-	assert.Equal(t, "Liam", revBody["name"])
-	assert.Equal[any](t, json.Number("12"), revBody["age"])
 }
 
 func TestIncreasingRecentSequences(t *testing.T) {

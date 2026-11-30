@@ -603,70 +603,99 @@ func TestSetAttachment(t *testing.T) {
 	assert.Equal(t, att, string(attBytes))
 }
 
+// TestRetrieveAncestorAttachments:
+//  1. Write 1-a, then 2-a with an attachment, then 6-a with a stub for that attachment.
+//  2. Optionally expire the old revision bodies of 1-a and 2-a, or prune 2-a from the rev tree.
+//  3. Push 3-b, which forks from 2-a and has the same stub, as a remote-wins ISGR write.
+//  4. Check that 3-b wins, the local branch is a tombstone, and the stub on 3-b loads 2-a's attachment.
 func TestRetrieveAncestorAttachments(t *testing.T) {
-	db, ctx := setupTestDBAllowConflicts(t)
-	defer db.Close(ctx)
-	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
+	const (
+		docID     = "doc"
+		attName   = "att1.txt"
+		attDigest = "sha1-Kq5sNclPz7QV2+lfQIuc6R7oRu0="
+	)
+	testCases := []struct {
+		name string
+		// revsLimit of 3 prunes 2-a from the rev tree once 6-a is written
+		revsLimit uint32
+		// deleteBackups removes the old revision bodies of 1-a and 2-a, as happens when they expire
+		deleteBackups bool
+	}{
+		{name: "fork point body backed up"},
+		{name: "fork point body expired", deleteBackups: true},
+		{name: "fork point pruned", revsLimit: 3},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, ctx := SetupTestDB(t)
+			defer db.Close(ctx)
+			require.False(t, db.AllowConflicts())
+			if tc.revsLimit > 0 {
+				db.RevsLimit = tc.revsLimit
+			}
+			collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
 
-	var body Body
-	db.RevsLimit = 3
+			// handleRev has already set ver and length on a stub by the time ISGR writes it
+			stub := func() map[string]any {
+				return map[string]any{attName: map[string]any{"stub": true, "revpos": 2, "digest": attDigest, "length": 11, "ver": AttVersion2}}
+			}
 
-	// Create document (rev 1)
-	text := `{"key": "value", "version": "1a"}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	doc, revID, err := collection.PutExistingRevWithBody(ctx, "doc", body, []string{"1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
+			_, _, err := collection.PutExistingRevWithBody(ctx, docID, Body{"v": "1a"}, []string{"1-a"}, true, ExistingVersionWithUpdateToHLV)
+			require.NoError(t, err)
+			_, _, err = collection.PutExistingRevWithBody(ctx, docID, Body{"v": "2a", BodyAttachments: map[string]any{attName: map[string]any{"data": "aGVsbG8gd29ybGQ="}}}, []string{"2-a", "1-a"}, true, ExistingVersionWithUpdateToHLV)
+			require.NoError(t, err)
+			_, _, err = collection.PutExistingRevWithBody(ctx, docID, Body{"v": "6a", BodyAttachments: stub()}, []string{"6-a", "5-a", "4-a", "3-a", "2-a"}, true, ExistingVersionWithUpdateToHLV)
+			require.NoError(t, err)
 
-	// Add an attachment to a document (rev 2)
-	text = `{"key": "value", "version": "2a", "_attachments": {"att1.txt": {"data": "YXR0MS50eHQ="}}}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	body[BodyRev] = revID
-	doc, _, err = collection.PutExistingRevWithBody(ctx, "doc", body, []string{"2-a", "1-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
+			if tc.deleteBackups {
+				for _, revID := range []string{"1-a", "2-a"} {
+					require.NoError(t, collection.dataStore.Delete(ctx, oldRevisionKey(docID, revID)))
+				}
+			}
 
-	text = `{"key": "value", "version": "3a", "_attachments": {"att1.txt": {"stub":true,"revpos":2,"digest":"sha1-gwwPApfQR9bzBKpqoEYwFmKp98A="}}}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	body[BodyRev] = revID
-	doc, _, err = collection.PutExistingRevWithBody(ctx, "doc", body, []string{"3-a", "2-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
+			doc, err := collection.GetDocument(ctx, docID, DocUnmarshalAll)
+			require.NoError(t, err)
+			_, forkPointInTree := doc.History["2-a"]
+			require.Equal(t, tc.revsLimit == 0, forkPointInTree)
 
-	text = `{"key": "value", "version": "4a", "_attachments": {"att1.txt": {"stub":true,"revpos":2,"digest":"sha1-gwwPApfQR9bzBKpqoEYwFmKp98A="}}}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	body[BodyRev] = revID
-	doc, _, err = collection.PutExistingRevWithBody(ctx, "doc", body, []string{"4-a", "3-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
+			remoteDoc := &Document{ID: docID, RevID: "3-b"}
+			remoteDoc.UpdateBody(Body{"v": "3b"})
+			remoteDoc.SetAttachments(stub())
+			_, _, err = collection.PutExistingRevWithConflictResolution(ctx, PutDocOptions{
+				NewDoc:           remoteDoc,
+				RevTreeHistory:   []string{"3-b", "2-a", "1-a"},
+				NoConflicts:      true,
+				ConflictResolver: NewConflictResolver(RemoteWinsConflictResolver, nil),
+				DocUpdateEvent:   ExistingVersionWithUpdateToHLV,
+			})
+			require.NoError(t, err)
 
-	text = `{"key": "value", "version": "5a", "_attachments": {"att1.txt": {"stub":true,"revpos":2,"digest":"sha1-gwwPApfQR9bzBKpqoEYwFmKp98A="}}}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	body[BodyRev] = revID
-	doc, _, err = collection.PutExistingRevWithBody(ctx, "doc", body, []string{"5-a", "4-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
+			doc, err = collection.GetDocument(ctx, docID, DocUnmarshalAll)
+			require.NoError(t, err)
+			require.Equal(t, "3-b", doc.GetRevTreeID())
+			require.Len(t, doc.History.GetLeaves(), 2)
+			for _, leaf := range doc.History.GetLeaves() {
+				if leaf != "3-b" {
+					require.True(t, doc.History[leaf].Deleted, "local branch should be tombstoned by remote wins")
+				}
+			}
 
-	text = `{"key": "value", "version": "6a", "_attachments": {"att1.txt": {"stub":true,"revpos":2,"digest":"sha1-gwwPApfQR9bzBKpqoEYwFmKp98A="}}}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	body[BodyRev] = revID
-	doc, _, err = collection.PutExistingRevWithBody(ctx, "doc", body, []string{"6-a", "5-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
+			rev, err := collection.GetRev(ctx, docID, "3-b", true, nil)
+			require.NoError(t, err)
+			require.Contains(t, maps.Keys(rev.Attachments), attName)
+			attMeta, ok := rev.Attachments[attName].(map[string]any)
+			require.True(t, ok)
+			assert.Equal[any](t, attDigest, attMeta["digest"])
+			revpos, _ := base.ToInt64(attMeta["revpos"])
+			assert.Equal(t, int64(2), revpos)
+			version, _ := GetAttachmentVersion(attMeta)
+			assert.Equal(t, AttVersion2, version)
 
-	text = `{"key": "value", "version": "3b", "type": "pruned"}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	body[BodyRev] = revID
-	doc, _, err = collection.PutExistingRevWithBody(ctx, "doc", body, []string{"3-b", "2-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
-
-	text = `{"key": "value", "version": "3b", "_attachments": {"att1.txt": {"stub":true,"revpos":2,"digest":"sha1-gwwPApfQR9bzBKpqoEYwFmKp98A="}}}`
-	assert.NoError(t, base.JSONUnmarshal([]byte(text), &body))
-	body[BodyRev] = revID
-	doc, _, err = collection.PutExistingRevWithBody(ctx, "doc", body, []string{"3-b", "2-a"}, false, ExistingVersionWithUpdateToHLV)
-	assert.NoError(t, err, "Couldn't create document")
-	log.Printf("doc: %v", doc)
+			atts, err := collection.loadAttachmentsData(ctx, rev.Attachments, 0, docID)
+			require.NoError(t, err)
+			assert.Equal[any](t, []byte("hello world"), atts[attName].(map[string]any)["data"])
+		})
+	}
 }
 
 func TestStoreAttachments(t *testing.T) {
