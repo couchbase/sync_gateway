@@ -414,18 +414,25 @@ func InitializeIndexes(ctx context.Context, n1QLStore base.N1QLStore, options In
 
 	base.InfofCtx(ctx, base.KeyAll, "Initializing %d indexes with numReplicas: %d...", len(requiredIndexes), options.NumReplicas)
 
-	for _, idx := range requiredIndexes {
-		err := idx.sgIndex.createIfNeeded(ctx, n1QLStore, options)
-		if err != nil {
-			if !errors.Is(err, base.ErrIndexBackgroundRetry) {
-				return base.RedactErrorf("Unable to install index %s: %v", base.MD(idx.sgIndex.simpleName), err)
+	createRequiredIndexes := func(ctx context.Context) error {
+		for _, idx := range requiredIndexes {
+			err := idx.sgIndex.createIfNeeded(ctx, n1QLStore, options)
+			if err != nil {
+				if !errors.Is(err, base.ErrIndexBackgroundRetry) {
+					return base.RedactErrorf("Unable to install index %s: %v", base.MD(idx.sgIndex.simpleName), err)
+				}
 			}
 		}
+		return nil
+	}
+	if err := createRequiredIndexes(ctx); err != nil {
+		return err
 	}
 
 	fullIndexNames := requiredIndexes.FullIndexNames()
-	// Issue BUILD INDEX for any deferred indexes.
-	buildErr := base.BuildDeferredIndexes(ctx, n1QLStore, fullIndexNames)
+	// Issue BUILD INDEX for any deferred indexes. createIfNeeded uses CREATE INDEX ... IF NOT EXISTS, so creating
+	// every required index again is safe if the build finds that one of them was never created.
+	buildErr := base.BuildDeferredIndexesWithRecreate(ctx, n1QLStore, fullIndexNames, createRequiredIndexes)
 	if buildErr != nil {
 		base.InfofCtx(ctx, base.KeyQuery, "Error building deferred indexes.  Error: %v", buildErr)
 		return buildErr

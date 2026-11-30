@@ -243,28 +243,51 @@ func waitForIndexExistence(ctx context.Context, store N1QLStore, indexName strin
 	return nil
 }
 
+// buildIndexNotFoundRecreateAfter is the number of BUILD INDEX attempts that may fail with "not found" before
+// BuildDeferredIndexesWithRecreate stops treating it as a propagation delay and creates the indexes again.
+// With the 1s doubling sleeper this allows about 7s on average for a new index to show up in system:indexes.
+const buildIndexNotFoundRecreateAfter = 3
+
 // BuildDeferredIndexes issues a build command for any deferred sync gateway indexes associated with the N1QLStore keyspace.
 func BuildDeferredIndexes(ctx context.Context, s N1QLStore, indexSet []string) error {
+	return BuildDeferredIndexesWithRecreate(ctx, s, indexSet, nil)
+}
+
+// BuildDeferredIndexesWithRecreate issues a build command for the given deferred indexes. If the build keeps failing
+// with an index not found error, recreate is called before each later attempt so that an index whose create was lost
+// on the server is created again. recreate must be safe to repeat (e.g. CREATE INDEX ... IF NOT EXISTS). With a nil
+// recreate, only the build is retried.
+func BuildDeferredIndexesWithRecreate(ctx context.Context, s N1QLStore, indexSet []string, recreate func(context.Context) error) error {
 	if len(indexSet) == 0 {
 		return nil
 	}
 
 	InfofCtx(ctx, KeyQuery, "Building deferred indexes: %v", indexSet)
 
-	// the provided indexes can be in a state that is not yet ready to take a build command
-	// there's a delay between the time of index creation and when it's actually found in the system:indexes table
-	// this results in buildIndexes returning a not found error for an index that was very recently created
-	worker := func() (shouldRetry bool, err error, value any) {
+	// An index not found error usually means a newly created index has not shown up in system:indexes yet, which a
+	// short wait fixes. It can also mean the create never happened: when two nodes send the same
+	// CREATE INDEX ... IF NOT EXISTS at once, the indexers can reject both as duplicates while Query still reports
+	// success to both. Retrying the build alone can't fix that, so after a few attempts the indexes are created again.
+	worker := func(state RetryState) (shouldRetry bool, err error, value any) {
 		err = buildIndexes(ctx, s, indexSet)
-		if IsIndexNotFoundError(err) {
+		if !IsIndexNotFoundError(err) {
+			return err != nil, err, nil
+		}
+		if recreate == nil || state.Attempt < buildIndexNotFoundRecreateAfter {
 			DebugfCtx(ctx, KeyQuery, "Index not found error when building indexes - will retry: %v", err)
 			return true, err, nil
 		}
-		return err != nil, err, nil
+		WarnfCtx(ctx, "Index not found when building indexes after %d attempts - the index may not have been created, creating indexes again: %v", state.Attempt, err)
+		if recreateErr := recreate(ctx); recreateErr != nil {
+			WarnfCtx(ctx, "Error creating indexes again - will retry: %v", recreateErr)
+		}
+		return true, err, nil
 	}
-	// Initial retry 1 seconds, max wait 30s, waits up to 10m
-	sleeper := CreateMaxDoublingSleeperFunc(20, 1000, 30000)
-	err, _ := RetryLoop(ctx, "BuildDeferredIndexes", worker, sleeper)
+	// Initial retry about 1s, doubling to about 30s, for 20 attempts (about 8m in total). Every node starting the
+	// same database runs this loop, often in step, so jitter spreads out their builds and their index re-creates -
+	// two nodes re-creating the same index at the same moment is the race that makes a create get lost.
+	sleeper := CreateMaxDoublingJitterSleeperFunc(20, 1000, 30000)
+	err, _ := RetryLoopWithOptions(ctx, "BuildDeferredIndexes", worker, sleeper)
 	if err != nil {
 		return err
 	}
