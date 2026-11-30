@@ -197,6 +197,24 @@ func TestCreateJitterSleeperFunc(t *testing.T) {
 	assert.Equal(t, -1, sleepMs)
 }
 
+func TestCreateMaxDoublingJitterSleeperFunc(t *testing.T) {
+
+	maxNumAttempts := 6
+	sleeper := CreateMaxDoublingJitterSleeperFunc(maxNumAttempts, 100, 400)
+
+	// The doubling sleeps are 100, 200, 400, 400, 400, 400 - each jittered sleep is in [d/2, 3d/2).
+	for i, d := range []int{100, 200, 400, 400, 400, 400} {
+		shouldContinue, sleepMs := sleeper(i + 1)
+		assert.True(t, shouldContinue)
+		assert.GreaterOrEqual(t, sleepMs, d/2)
+		assert.Less(t, sleepMs, d*3/2)
+	}
+
+	shouldContinue, sleepMs := sleeper(maxNumAttempts + 1)
+	assert.False(t, shouldContinue)
+	assert.Equal(t, -1, sleepMs)
+}
+
 func TestCreateJitterSleeperFuncZeroJitter(t *testing.T) {
 
 	sleeper := CreateJitterSleeperFunc(3, 0)
