@@ -57,6 +57,7 @@ func TestPrefixTestcaseClassnamesFillsPackageForTestMain(t *testing.T) {
 	output := filepath.Join(dir, "out.xml")
 	require.NoError(t, os.WriteFile(input, []byte(xmlData), 0o600))
 
+	initLogger(testing.Verbose())
 	require.NoError(t, prefixTestcaseClassnames(input, output, "integration-EE-"))
 
 	out, err := os.ReadFile(output)
