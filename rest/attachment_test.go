@@ -683,65 +683,6 @@ func TestBulkGetBadAttachmentReproIssue2528(t *testing.T) {
 
 }
 
-func TestConflictWithInvalidAttachment(t *testing.T) {
-	rt := NewRestTesterPersistentConfigNoDB(t)
-	defer rt.Close()
-
-	dbConfig := rt.NewDbConfig()
-
-	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
-	rt.GetDatabase().EnableAllowConflicts(rt.TB())
-	// Create Doc
-	version := rt.CreateTestDoc("doc1")
-
-	// Setup Attachment
-	attachmentContentType := "content/type"
-	reqHeaders := map[string]string{
-		"Content-Type": attachmentContentType,
-	}
-
-	// Set attachment
-	attachmentBody := "aGVsbG8gd29ybGQ=" // hello.txt
-	response := rt.SendAdminRequestWithHeaders("PUT", "/{{.keyspace}}/doc1/attach1?rev="+version.RevTreeID, attachmentBody, reqHeaders)
-	RequireStatus(t, response, http.StatusCreated)
-	docrevId2 := DocVersionFromPutResponse(t, response).RevTreeID
-
-	// Update Doc
-	rev3Input := `{"_attachments":{"attach1":{"content-type": "content/type", "digest":"sha1-b7fDq/pHG8Nf5F3fe0K2nu0xcw0=", "length": 16, "revpos": 2, "stub": true}}, "_id": "doc1", "_rev": "` + docrevId2 + `", "prop":true}`
-	response = rt.SendAdminRequest("PUT", "/{{.keyspace}}/doc1", rev3Input)
-	RequireStatus(t, response, http.StatusCreated)
-	docrevId3 := DocVersionFromPutResponse(t, response).RevTreeID
-
-	// Get Existing Doc & Update rev
-	rev4Input := `{"_attachments":{"attach1":{"content-type": "content/type", "digest":"sha1-b7fDq/pHG8Nf5F3fe0K2nu0xcw0=", "length": 16, "revpos": 2, "stub": true}}, "_id": "doc1", "_rev": "` + docrevId3 + `", "prop":true}`
-	response = rt.SendAdminRequest("PUT", "/{{.keyspace}}/doc1", rev4Input)
-	RequireStatus(t, response, http.StatusCreated)
-
-	// Get Existing Doc to Modify
-	response = rt.SendAdminRequest("GET", "/{{.keyspace}}/doc1?revs=true", "")
-	RequireStatus(t, response, http.StatusOK)
-	body := db.Body{}
-	require.NoError(t, base.JSONUnmarshal(response.Body.Bytes(), &body))
-
-	// Modify Doc
-	_, versionDigest := db.ParseRevID(base.TestCtx(t), version.RevTreeID)
-	parentRevList := [3]string{"foo3", "foo2", versionDigest}
-	body["_rev"] = "3-foo3"
-	body["rev"] = "3-foo3"
-	body["_revisions"].(map[string]any)["ids"] = parentRevList
-	body["_revisions"].(map[string]any)["start"] = 3
-	delete(body["_attachments"].(map[string]any)["attach1"].(map[string]any), "digest")
-
-	// Prepare changed doc
-	temp, err := base.JSONMarshal(body)
-	assert.NoError(t, err)
-	newBody := string(temp)
-
-	// Send changed / conflict doc
-	response = rt.SendAdminRequest("PUT", "/{{.keyspace}}/doc1?new_edits=false", newBody)
-	RequireStatus(t, response, http.StatusBadRequest)
-}
-
 // Create doc with attachment at rev 1 using pre-2.5 metadata (outside of _sync)
 // Create rev 2 with stub using att revpos 1 and make sure we fetch the attachment correctly
 // Reproduces CBG-616

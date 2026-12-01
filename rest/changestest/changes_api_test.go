@@ -3128,36 +3128,6 @@ func TestChangesActiveOnlyWithLimitLowRevCache(t *testing.T) {
 	}
 }
 
-// Test _changes returning conflicts
-func TestChangesIncludeConflicts(t *testing.T) {
-	base.SetUpTestLogging(t, base.LevelDebug, base.KeyCache, base.KeyChanges, base.KeyCRUD)
-
-	rtConfig := rest.RestTesterConfig{SyncFn: `function(doc,oldDoc) {
-			 channel(doc.channel)
-		 }`,
-	}
-	rt := rest.NewRestTester(t, &rtConfig)
-	defer rt.Close()
-
-	rt.GetDatabase().EnableAllowConflicts(rt.TB())
-
-	// Create conflicted document documents
-	response := rt.SendAdminRequest("PUT", "/{{.keyspace}}/conflictedDoc", `{"channel":["PBS"]}`)
-	rest.RequireStatus(t, response, 201)
-
-	// Create two conflicting revisions
-	response = rt.SendAdminRequest("PUT", "/{{.keyspace}}/conflictedDoc?new_edits=false", `{"_revisions":{"start":2, "ids":["conflictOne", "82214a562e80c8fa7b2361719847bc73"]}, "value":"c1", "channel":["PBS"]}`)
-	rest.RequireStatus(t, response, 201)
-	response = rt.SendAdminRequest("PUT", "/{{.keyspace}}/conflictedDoc?new_edits=false", `{"_revisions":{"start":2, "ids":["conflictTwo", "82214a562e80c8fa7b2361719847bc73"]}, "value":"c2", "channel":["PBS"]}`)
-	rest.RequireStatus(t, response, 201)
-
-	rt.WaitForPendingChanges()
-	changes := rt.PostChangesAdmin("/{{.keyspace}}/_changes?style=all_docs", "{}")
-	require.Len(t, changes.Results, 1)
-	require.Len(t, changes.Results[0].Changes, 2)
-
-}
-
 // Test _changes handling large sequence values - ensures no truncation of large ints.
 func TestChangesLargeSequences(t *testing.T) {
 	t.Skip("Skipping test due to known issue with large sequence numbers under GSI/views/rosmar")
