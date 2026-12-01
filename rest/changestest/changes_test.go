@@ -260,7 +260,6 @@ func TestChangesSinceLogging(t *testing.T) {
 	})
 }
 
-// Test for wrong _changes entries for user joining a populated channel
 // TestChangesSentLogging checks that each REST changes feed type logs each entry it sends.
 func TestChangesSentLogging(t *testing.T) {
 	base.SetUpTestLogging(t, base.LevelDebug, base.KeyChanges)
@@ -304,6 +303,7 @@ func TestChangesSentLogging(t *testing.T) {
 	})
 }
 
+// Test for wrong _changes entries for user joining a populated channel
 func TestUserJoiningPopulatedChannel(t *testing.T) {
 
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyCache, base.KeyAccess, base.KeyCRUD, base.KeyChanges)
