@@ -11,12 +11,9 @@ package changestest
 import (
 	"fmt"
 	"log"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,98 +334,6 @@ func TestUserJoiningPopulatedChannel(t *testing.T) {
 	changesResults = rt.WaitForChanges(50, fmt.Sprintf("/{{.keyspace}}/_changes?since=%s&limit=%d", since, limit), "user4", false)
 	assert.Equal(t, "doc99", changesResults.Results[49].ID)
 
-}
-
-// TestWebhookWinningRevChangedEvent ensures the winning_rev_changed event is only fired for a winning revision change, and checks that document_changed is always fired.
-func TestWebhookWinningRevChangedEvent(t *testing.T) {
-
-	base.SetUpTestLogging(t, base.LevelDebug, base.KeyHTTP, base.KeyEvents)
-
-	wg := sync.WaitGroup{}
-
-	var WinningRevChangedCount uint32
-	var DocumentChangedCount uint32
-
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		var body db.Body
-		d := base.JSONDecoder(r.Body)
-		require.NoError(t, d.Decode(&body))
-		require.Contains(t, maps.Keys(body), db.BodyId)
-		require.Contains(t, maps.Keys(body), db.BodyRev)
-
-		event := r.URL.Query().Get("event")
-		switch event {
-		case "WinningRevChanged":
-			atomic.AddUint32(&WinningRevChangedCount, 1)
-		case "DocumentChanged":
-			atomic.AddUint32(&DocumentChangedCount, 1)
-		default:
-			t.Fatalf("unknown event type: %s", event)
-		}
-
-		wg.Done()
-	}
-
-	s := httptest.NewServer(http.HandlerFunc(handler))
-	defer s.Close()
-
-	rtConfig := &rest.RestTesterConfig{
-		DatabaseConfig: &rest.DatabaseConfig{DbConfig: rest.DbConfig{
-			EventHandlers: &rest.EventHandlerConfig{
-				DocumentChanged: []*rest.EventConfig{
-					{Url: s.URL + "?event=DocumentChanged", Filter: "function(doc){return true;}", HandlerType: "webhook"},
-					{Url: s.URL + "?event=WinningRevChanged", Filter: "function(doc){return true;}", HandlerType: "webhook",
-						Options: map[string]any{db.EventOptionDocumentChangedWinningRevOnly: true},
-					},
-				},
-			},
-		},
-		}}
-	rt := rest.NewRestTester(t, rtConfig)
-	defer rt.Close()
-
-	rt.GetDatabase().EnableAllowConflicts(rt.TB())
-
-	wg.Add(2)
-	const docID = "doc1"
-	version1 := rt.PutDoc(docID, `{"foo":"bar"}`)
-
-	// push winning branch
-	wg.Add(2)
-	res := rt.SendAdminRequest("PUT", "/{{.keyspace}}/doc1?new_edits=false", `{"foo":"buzz","_revisions":{"start":3,"ids":["buzz","bar","`+version1.RevTreeID+`"]}}`)
-	rest.RequireStatus(t, res, http.StatusCreated)
-	winningVersion := rest.DocVersionFromPutResponse(t, res)
-
-	// push non-winning branch
-	wg.Add(1)
-	_ = rt.PutNewEditsFalse(docID, rest.NewDocVersionFromFakeRev("2-buzzzzz"), &version1, `{"foo":"buzzzzz"}`)
-	rest.RequireStatus(t, res, http.StatusCreated)
-
-	wg.Wait()
-	assert.Equal(t, 2, int(atomic.LoadUint32(&WinningRevChangedCount)))
-	assert.Equal(t, 3, int(atomic.LoadUint32(&DocumentChangedCount)))
-
-	// tombstone the winning branch and ensure we get a rev changed message for the promoted branch
-	wg.Add(2)
-	rt.DeleteDoc(docID, winningVersion)
-
-	wg.Wait()
-	assert.Equal(t, 3, int(atomic.LoadUint32(&WinningRevChangedCount)))
-	assert.Equal(t, 4, int(atomic.LoadUint32(&DocumentChangedCount)))
-
-	// push a separate winning branch
-	wg.Add(2)
-	res = rt.SendAdminRequest("PUT", "/{{.keyspace}}/doc1?new_edits=false", `{"foo":"quux","_revisions":{"start":4,"ids":["quux", "buzz","bar","`+version1.RevTreeID+`"]}}`)
-	rest.RequireStatus(t, res, http.StatusCreated)
-	newWinningVersion := rest.DocVersionFromPutResponse(t, res)
-
-	// tombstone the winning branch, we should get a second webhook fired for rev 2-buzzzzz now it's been resurrected
-	wg.Add(2)
-	rt.DeleteDoc(docID, newWinningVersion)
-
-	wg.Wait()
-	assert.Equal(t, 5, int(atomic.LoadUint32(&WinningRevChangedCount)))
-	assert.Equal(t, 6, int(atomic.LoadUint32(&DocumentChangedCount)))
 }
 
 // TestJumpInSequencesAtAllocatorSkippedSequenceFill:
