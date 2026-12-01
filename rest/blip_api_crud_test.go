@@ -19,6 +19,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,390 +39,93 @@ import (
 	"github.com/couchbase/sync_gateway/testing/sgtest"
 )
 
-// Start subChanges w/ continuous=true, batchsize=10
-// Make several updates
-// Wait until we get the expected updates
+// TestContinuousChangesSubscription:
+//  1. Start a continuous pull with a changes batch size of 10.
+//  2. Write docs while the pull is running.
+//  3. Check that every doc is received in more than one changes batch.
 func TestContinuousChangesSubscription(t *testing.T) {
 	base.LongRunningTest(t)
-
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg, base.KeyChanges, base.KeyCache)
 
-	bt := NewBlipTester(t)
-	defer func() {
-		unsubChangesRequest := bt.newRequest()
-		blip.NewRequest()
-		unsubChangesRequest.SetProfile(db.MessageUnsubChanges)
-		assert.True(t, bt.sender.Send(unsubChangesRequest))
-		unsubChangesResponse := unsubChangesRequest.Response()
-		assert.Equal(t, "", unsubChangesResponse.Properties[db.BlipErrorCode])
-		bt.Close()
-	}()
-	// Counter/Waitgroup to help ensure that all callbacks on continuous changes handler are received
-	receivedChangesWg := sync.WaitGroup{}
+	btcRunner := NewBlipTesterClientRunner(t)
+	btcRunner.Run(func(t *testing.T) {
+		rt := NewRestTester(t, &RestTesterConfig{SyncFn: channels.DocChannelsSyncFunction})
+		defer rt.Close()
 
-	// When this test sends subChanges, Sync Gateway will send a changes request that must be handled
-	lastReceivedSeq := float64(0)
-	var numbatchesReceived int32
-	nonIntegerSequenceReceived := false
-	changeCount := 0
-	bt.blipContext.HandlerForProfile["changes"] = func(request *blip.Message) {
+		const username = "alice"
+		rt.CreateUser(username, []string{"A"})
+		btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{Username: username})
+		defer btc.Close()
 
-		body, err := request.Body()
-		require.NoError(t, err)
-		if string(body) != "null" {
+		btcRunner.StartPullSince(btc.id, BlipTesterPullOptions{Continuous: true, Since: "0", BatchSize: new(10)})
 
-			atomic.AddInt32(&numbatchesReceived, 1)
-
-			// Expected changes body: [[1,"foo","1-abc"]]
-			changeListReceived := [][]any{}
-			err = base.JSONUnmarshal(body, &changeListReceived)
-			assert.NoError(t, err, "Error unmarshalling changes received")
-
-			for _, change := range changeListReceived {
-
-				// The change should have three items in the array
-				// [1,"foo","1-abc"]
-				assert.Len(t, change, 3)
-
-				// Make sure sequence numbers are monotonically increasing
-				receivedSeq, ok := change[0].(float64)
-				if ok {
-					assert.True(t, receivedSeq > lastReceivedSeq)
-					lastReceivedSeq = receivedSeq
-				} else {
-					nonIntegerSequenceReceived = true
-					log.Printf("Unexpected non-integer sequence received: %v", change[0])
-				}
-
-				// Verify doc id and rev id have expected vals
-				docID := change[1].(string)
-				assert.True(t, strings.HasPrefix(docID, "foo"))
-				assert.Equal(t, "1-abc", change[2]) // Rev id of pushed rev
-				changeCount++
-				receivedChangesWg.Done()
-			}
-
+		const numDocs = 1499
+		expectedVersions := make(map[string]DocVersion, numDocs)
+		for i := range numDocs {
+			docID := fmt.Sprintf("doc-%d", i)
+			expectedVersions[docID] = rt.PutDoc(docID, `{"channels": ["A"]}`)
 		}
+		// a rev is only sent after its changes batch is handled, so every changes batch is stored once all revs arrive
+		btcRunner.WaitForVersions(btc.id, expectedVersions)
 
-		if !request.NoReply() {
-			// Send an empty response to avoid the Sync: Invalid response to 'changes' message
-			response := request.Response()
-			emptyResponseVal := []any{}
-			emptyResponseValBytes, err := base.JSONMarshal(emptyResponseVal)
-			assert.NoError(t, err, "Error marshalling response")
-			response.SetBody(emptyResponseValBytes)
-		}
-
-	}
-
-	// Send subChanges to subscribe to changes, which will cause the "changes" profile handler above to be called back
-	subChangesRequest := bt.newRequest()
-	subChangesRequest.SetProfile("subChanges")
-	subChangesRequest.Properties["continuous"] = "true"
-	subChangesRequest.Properties["batch"] = "10" // default batch size is 200, lower this to 10 to make sure we get multiple batches
-	subChangesRequest.SetCompressed(false)
-	sent := bt.sender.Send(subChangesRequest)
-	assert.True(t, sent)
-	subChangesResponse := subChangesRequest.Response()
-	assert.Equal(t, subChangesRequest.SerialNumber(), subChangesResponse.SerialNumber())
-
-	for i := 1; i < 1500; i++ {
-		// // Add a change: Send an unsolicited doc revision in a rev request
-		receivedChangesWg.Add(1)
-		bt.SendRev(
-			fmt.Sprintf("foo-%d", i),
-			"1-abc",
-			[]byte(`{"key": "val"}`),
-			blip.Properties{},
-		)
-	}
-
-	// Wait until all expected changes are received by change handler
-	base.WaitWithTimeout(t, &receivedChangesWg, time.Second*30)
-
-	// Since batch size was set to 10, and 15 docs were added, expect at _least_ 2 batches
-	numBatchesReceivedSnapshot := atomic.LoadInt32(&numbatchesReceived)
-	assert.True(t, numBatchesReceivedSnapshot >= 2)
-
-	assert.False(t, nonIntegerSequenceReceived, "Unexpected non-integer sequence seen.")
+		batches := btcRunner.GetChangesBatches(btc.id)
+		require.GreaterOrEqual(t, countChangesBatches(batches), 2)
+		require.ElementsMatch(t, slices.Collect(maps.Keys(expectedVersions)), changesDocIDs(batches))
+		btcRunner.UnsubPullChanges(btc.id)
+	})
 }
 
-// Make several updates
-// Start subChanges w/ continuous=false, batchsize=20
-// Validate we get the expected updates and changes ends
+// TestBlipOneShotChangesSubscription:
+//  1. Write docs.
+//  2. Run a one-shot pull with a changes batch size of 10.
+//  3. Check that the expected docs are received in order in more than one changes batch.
 func TestBlipOneShotChangesSubscription(t *testing.T) {
-
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg)
 
-	bt := NewBlipTester(t)
-	defer bt.Close()
-
-	// Counter/Waitgroup to help ensure that all callbacks on continuous changes handler are received
-	receivedChangesWg := sync.WaitGroup{}
-	receivedCaughtUpChange := false
-
-	// Build set of docids
-	docIdsReceived := make(map[string]bool)
-	for i := 1; i < 105; i++ {
-		docIdsReceived[fmt.Sprintf("preOneShot-%d", i)] = false
+	testCases := []struct {
+		name        string
+		numDocs     int
+		docIDFilter bool // pull only every 5th doc with a doc ID filter
+	}{
+		{name: "all docs", numDocs: 104},
+		{name: "doc ID filter", numDocs: 100, docIDFilter: true},
 	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			btcRunner := NewBlipTesterClientRunner(t)
+			btcRunner.Run(func(t *testing.T) {
+				rt := NewRestTester(t, &RestTesterConfig{SyncFn: channels.DocChannelsSyncFunction})
+				defer rt.Close()
 
-	// When this test sends subChanges, Sync Gateway will send a changes request that must be handled
-	lastReceivedSeq := float64(0)
-	var numbatchesReceived int32
-	bt.blipContext.HandlerForProfile["changes"] = func(request *blip.Message) {
+				const username = "alice"
+				rt.CreateUser(username, []string{"A"})
+				btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{Username: username})
+				defer btc.Close()
 
-		body, err := request.Body()
-		require.NoError(t, err)
-
-		if string(body) != "null" {
-
-			atomic.AddInt32(&numbatchesReceived, 1)
-
-			// Expected changes body: [[1,"foo","1-abc"]]
-			changeListReceived := [][]any{}
-			err = base.JSONUnmarshal(body, &changeListReceived)
-			assert.NoError(t, err, "Error unmarshalling changes received")
-
-			for _, change := range changeListReceived {
-
-				// The change should have three items in the array
-				// [1,"foo","1-abc"]
-				assert.Len(t, change, 3)
-
-				// Make sure sequence numbers are monotonically increasing
-				receivedSeq, ok := change[0].(float64)
-				require.True(t, ok, "Expected sequence to be float64, was %T", change[0])
-				assert.True(t, receivedSeq > lastReceivedSeq)
-				lastReceivedSeq = receivedSeq
-
-				// Verify doc id and rev id have expected vals
-				docID := change[1].(string)
-				assert.True(t, strings.HasPrefix(docID, "preOneShot"))
-				assert.Equal(t, "1-abc", change[2]) // Rev id of pushed rev
-				docIdsReceived[docID] = true
-				receivedChangesWg.Done()
-			}
-
-		} else {
-			receivedCaughtUpChange = true
-			receivedChangesWg.Done()
-
-		}
-
-		if !request.NoReply() {
-			// Send an empty response to avoid the Sync: Invalid response to 'changes' message
-			response := request.Response()
-			emptyResponseVal := []any{}
-			emptyResponseValBytes, err := base.JSONMarshal(emptyResponseVal)
-			assert.NoError(t, err, "Error marshalling response")
-			response.SetBody(emptyResponseValBytes)
-		}
-
-	}
-
-	// Increment waitgroup to account for the expected 'caught up' nil changes entry.
-	receivedChangesWg.Add(1)
-
-	cacheWaiter := bt.DatabaseContext().NewDCPCachingCountWaiter(t)
-	cacheWaiter.Add(len(docIdsReceived))
-	// Add documents
-	for docID := range docIdsReceived {
-		// // Add a change: Send an unsolicited doc revision in a rev request
-		bt.SendRev(
-			docID,
-			"1-abc",
-			[]byte(`{"key": "val"}`),
-			blip.Properties{},
-		)
-		receivedChangesWg.Add(1)
-	}
-
-	// Wait for documents to be processed and available for changes
-	cacheWaiter.Wait()
-
-	// Send subChanges to subscribe to changes, which will cause the "changes" profile handler above to be called back
-	subChangesRequest := bt.newRequest()
-	subChangesRequest.SetProfile("subChanges")
-	subChangesRequest.Properties["continuous"] = "false"
-	subChangesRequest.Properties["batch"] = "10" // default batch size is 200, lower this to 10 to make sure we get multiple batches
-	subChangesRequest.SetCompressed(false)
-	sent := bt.sender.Send(subChangesRequest)
-	assert.True(t, sent)
-	subChangesResponse := subChangesRequest.Response()
-	assert.Equal(t, subChangesRequest.SerialNumber(), subChangesResponse.SerialNumber())
-
-	// Wait until all expected changes are received by change handler
-	base.WaitWithTimeout(t, &receivedChangesWg, time.Second*60)
-
-	// Since batch size was set to 10, and 15 docs were added, expect at _least_ 2 batches
-	numBatchesReceivedSnapshot := atomic.LoadInt32(&numbatchesReceived)
-	assert.True(t, numBatchesReceivedSnapshot >= 2)
-
-	// Validate all expected documents were received.
-	for docID, received := range docIdsReceived {
-		if !received {
-			t.Errorf("Did not receive expected doc %s in changes", docID)
-		}
-	}
-
-	// Validate that the 'caught up' message was sent
-	assert.True(t, receivedCaughtUpChange)
-
-	require.Equal(t, int64(1), bt.restTester.GetDatabase().DbStats.CBLReplicationPullStats.NumPullReplTotalOneShot.Value())
-	base.RequireWaitForStat(t, bt.restTester.GetDatabase().DbStats.CBLReplicationPullStats.NumPullReplActiveOneShot.Value, 0)
-}
-
-// Test subChanges w/ docID filter
-func TestBlipSubChangesDocIDFilter(t *testing.T) {
-
-	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg)
-
-	bt := NewBlipTester(t)
-	defer bt.Close()
-	// Counter/Waitgroup to help ensure that all callbacks on continuous changes handler are received
-	receivedChangesWg := sync.WaitGroup{}
-	receivedCaughtUpChange := false
-
-	// Build set of docids
-	docIDsSent := make([]string, 0)
-	docIDsExpected := make([]string, 0)
-	docIDsReceived := make(map[string]bool)
-	for i := 1; i <= 100; i++ {
-		docID := fmt.Sprintf("docIDFiltered-%d", i)
-		docIDsSent = append(docIDsSent, docID)
-		// Filter to every 5th doc
-		if i%5 == 0 {
-			docIDsExpected = append(docIDsExpected, docID)
-			docIDsReceived[docID] = false
-		}
-	}
-
-	// When this test sends subChanges, Sync Gateway will send a changes request that must be handled
-	lastReceivedSeq := float64(0)
-	var numbatchesReceived int32
-
-	bt.blipContext.HandlerForProfile["changes"] = func(request *blip.Message) {
-
-		body, err := request.Body()
-		require.NoError(t, err)
-
-		if string(body) != "null" {
-
-			atomic.AddInt32(&numbatchesReceived, 1)
-
-			// Expected changes body: [[1,"foo","1-abc"]]
-			changeListReceived := [][]any{}
-			err = base.JSONUnmarshal(body, &changeListReceived)
-			assert.NoError(t, err, "Error unmarshalling changes received")
-
-			for _, change := range changeListReceived {
-
-				// The change should have three items in the array
-				// [1,"foo","1-abc"]
-				assert.Len(t, change, 3)
-
-				// Make sure sequence numbers are monotonically increasing
-				receivedSeq, ok := change[0].(float64)
-				require.True(t, ok, "Expected sequence to be float64, was %T", change[0])
-				assert.True(t, receivedSeq > lastReceivedSeq)
-				lastReceivedSeq = receivedSeq
-
-				// Verify doc id and rev id have expected vals
-				docID := change[1].(string)
-				assert.True(t, strings.HasPrefix(docID, "docIDFiltered"))
-				assert.Equal(t, "1-abc", change[2]) // Rev id of pushed rev
-				log.Printf("Changes got docID: %s", docID)
-
-				// Ensure we only receive expected docs
-				_, isExpected := docIDsReceived[docID]
-				if !isExpected {
-					t.Errorf("Received unexpected docId: %s", docID)
-				} else {
-					// Add to received set, to ensure we get all expected docs
-					docIDsReceived[docID] = true
-					receivedChangesWg.Done()
+				var expectedDocIDs []string
+				for i := range tc.numDocs {
+					docID := fmt.Sprintf("doc-%d", i)
+					_ = rt.PutDoc(docID, `{"channels": ["A"]}`)
+					if !tc.docIDFilter || i%5 == 0 {
+						expectedDocIDs = append(expectedDocIDs, docID)
+					}
 				}
+				rt.WaitForPendingChanges()
 
-			}
+				pullOpts := BlipTesterPullOptions{Since: "0", BatchSize: new(10)}
+				if tc.docIDFilter {
+					pullOpts.DocIDs = expectedDocIDs
+				}
+				batches := btcRunner.OneshotPull(btc.id, pullOpts)
+				require.GreaterOrEqual(t, len(batches), 2)
+				require.Equal(t, expectedDocIDs, changesDocIDs(batches))
 
-		} else {
-			receivedCaughtUpChange = true
-			receivedChangesWg.Done()
-
-		}
-
-		if !request.NoReply() {
-			// Send an empty response to avoid the Sync: Invalid response to 'changes' message
-			response := request.Response()
-			emptyResponseVal := []any{}
-			emptyResponseValBytes, err := base.JSONMarshal(emptyResponseVal)
-			assert.NoError(t, err, "Error marshalling response")
-			response.SetBody(emptyResponseValBytes)
-		}
-
+				pullStats := rt.GetDatabase().DbStats.CBLReplicationPullStats
+				require.Equal(t, int64(1), pullStats.NumPullReplTotalOneShot.Value())
+				base.RequireWaitForStat(t, pullStats.NumPullReplActiveOneShot.Value, 0)
+			})
+		})
 	}
-
-	// Increment waitgroup to account for the expected 'caught up' nil changes entry.
-	receivedChangesWg.Add(1)
-
-	cacheWaiter := bt.DatabaseContext().NewDCPCachingCountWaiter(t)
-
-	// Add documents
-	for _, docID := range docIDsSent {
-		// // Add a change: Send an unsolicited doc revision in a rev request
-		bt.SendRev(
-			docID,
-			"1-abc",
-			[]byte(`{"key": "val"}`),
-			blip.Properties{},
-		)
-	}
-	receivedChangesWg.Add(len(docIDsExpected))
-
-	// Wait for documents to be processed and available for changes
-	// 105 docs +
-	cacheWaiter.AddAndWait(len(docIDsExpected))
-
-	// TODO: Attempt a subChanges w/ continuous=true and docID filter
-
-	// Send subChanges to subscribe to changes, which will cause the "changes" profile handler above to be called back
-	subChangesRequest := bt.newRequest()
-	subChangesRequest.SetProfile("subChanges")
-	subChangesRequest.Properties["continuous"] = "false"
-	subChangesRequest.Properties["batch"] = "10" // default batch size is 200, lower this to 5 to make sure we get multiple batches
-	subChangesRequest.SetCompressed(false)
-
-	body := db.SubChangesBody{DocIDs: docIDsExpected}
-	bodyBytes, err := base.JSONMarshal(body)
-	assert.NoError(t, err, "Error marshalling subChanges body.")
-
-	subChangesRequest.SetBody(bodyBytes)
-
-	sent := bt.sender.Send(subChangesRequest)
-	assert.True(t, sent)
-	subChangesResponse := subChangesRequest.Response()
-	assert.Equal(t, subChangesRequest.SerialNumber(), subChangesResponse.SerialNumber())
-
-	// Wait until all expected changes are received by change handler
-	base.WaitWithTimeout(t, &receivedChangesWg, time.Second*15)
-
-	// Since batch size was set to 10, and 15 docs were added, expect at _least_ 2 batches
-	numBatchesReceivedSnapshot := atomic.LoadInt32(&numbatchesReceived)
-	assert.True(t, numBatchesReceivedSnapshot >= 2)
-	// Validate that the 'caught up' message was sent
-	assert.True(t, receivedCaughtUpChange)
-
-	// Validate all expected documents were received.
-	for docID, received := range docIDsReceived {
-		if !received {
-			t.Errorf("Did not receive expected doc %s in changes", docID)
-		}
-	}
-
-	// Validate that the 'caught up' message was sent
-	assert.True(t, receivedCaughtUpChange)
-
 }
 
 // Push proposed changes and ensure that the server accepts them
@@ -702,130 +406,35 @@ function(doc, oldDoc) {
 
 }
 
-// Start subChanges w/ continuous=true, batchsize=20
-// Write a doc that grants access to itself for the active replication's user
+// TestContinuousChangesDynamicGrant:
+//  1. Start subChanges w/ continuous=true.
+//  2. Write a doc that grants access to itself for the active replication's user.
 func TestContinuousChangesDynamicGrant(t *testing.T) {
-
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg, base.KeyChanges, base.KeyCache)
-	// Initialize restTester here, so that we can use custom sync function, and later modify user
-	syncFunction := `
-function(doc, oldDoc) {
-  access(doc.accessUser, doc.accessChannel)
-  channel(doc.channels)
-}
 
-`
+	btcRunner := NewBlipTesterClientRunner(t)
+	btcRunner.Run(func(t *testing.T) {
+		rt := NewRestTester(t, &RestTesterConfig{SyncFn: `function(doc, oldDoc) {
+			access(doc.accessUser, doc.accessChannel);
+			channel(doc.channels);
+		}`})
+		defer rt.Close()
 
-	rtConfig := RestTesterConfig{SyncFn: syncFunction}
-	rt := NewRestTester(t, &rtConfig)
-	defer rt.Close()
+		const user1 = "user1"
+		rt.CreateUser(user1, nil)
+		btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{Username: user1})
+		defer btc.Close()
 
-	const user1 = "user1"
-	rt.CreateUser(user1, nil)
-	// Create bliptester that is connected as user1, with no access to channel ABC
-	bt := NewBlipTesterFromSpecWithRT(rt, &BlipTesterSpec{
-		connectingUsername: user1,
+		btcRunner.StartPull(btc.id)
+
+		// grant user1 access to channel ABC with a doc that is also in channel ABC
+		const docID = "grantDoc"
+		const docBody = `{"accessUser":"user1", "accessChannel":"ABC", "channels":["ABC"]}`
+		version := rt.PutDoc(docID, docBody)
+
+		body := btcRunner.WaitForVersion(btc.id, docID, version)
+		require.JSONEq(t, docBody, string(body))
 	})
-	defer bt.Close()
-
-	// Counter/Waitgroup to help ensure that all callbacks on continuous changes handler are received
-	receivedChangesWg := sync.WaitGroup{}
-	revsFinishedWg := sync.WaitGroup{}
-
-	// When this test sends subChanges, Sync Gateway will send a changes request that must be handled
-	lastReceivedSeq := float64(0)
-	var numbatchesReceived int32
-	nonIntegerSequenceReceived := false
-	changeCount := 0
-	bt.blipContext.HandlerForProfile["changes"] = func(request *blip.Message) {
-
-		body, err := request.Body()
-		require.NoError(t, err)
-		responseVal := [][]any{}
-		if string(body) != "null" {
-
-			atomic.AddInt32(&numbatchesReceived, 1)
-
-			// Expected changes body: [[1,"foo","1-abc"]]
-			changeListReceived := [][]any{}
-			err = base.JSONUnmarshal(body, &changeListReceived)
-			assert.NoError(t, err, "Error unmarshalling changes received")
-
-			for _, change := range changeListReceived {
-
-				// The change should have three items in the array
-				// [1,"foo","1-abc"]
-				assert.Len(t, change, 3)
-
-				// Make sure sequence numbers are monotonically increasing
-				receivedSeq, ok := change[0].(float64)
-				if ok {
-					assert.True(t, receivedSeq > lastReceivedSeq)
-					lastReceivedSeq = receivedSeq
-				} else {
-					nonIntegerSequenceReceived = true
-					log.Printf("Unexpected non-integer sequence received: %v", change[0])
-				}
-
-				revID := change[2].(string)
-				responseVal = append(responseVal, []any{revID})
-				changeCount++
-				receivedChangesWg.Done()
-			}
-
-		}
-
-		if !request.NoReply() {
-			// Send an empty response to avoid the Sync: Invalid response to 'changes' message
-			response := request.Response()
-			responseValBytes, err := base.JSONMarshal(responseVal)
-			assert.NoError(t, err, "Error marshalling response")
-			response.SetBody(responseValBytes)
-		}
-
-	}
-
-	// -------- Rev handler callback --------
-	bt.blipContext.HandlerForProfile["rev"] = func(request *blip.Message) {
-		defer revsFinishedWg.Done()
-		body, err := request.Body()
-		require.NoError(t, err)
-
-		var doc RestDocument
-		err = base.JSONUnmarshal(body, &doc)
-		if err != nil {
-			panic(fmt.Sprintf("Unexpected err: %v", err))
-		}
-		log.Printf("got rev message: %+v", doc)
-		_, isRemoved := doc[db.BodyRemoved]
-		assert.False(t, isRemoved)
-
-	}
-
-	// Send subChanges to subscribe to changes, which will cause the "changes" profile handler above to be called back
-	subChangesRequest := bt.newRequest()
-	subChangesRequest.SetProfile("subChanges")
-	subChangesRequest.Properties["continuous"] = "true"
-	subChangesRequest.Properties["batch"] = "10" // default batch size is 200, lower this to 10 to make sure we get multiple batches
-	subChangesRequest.SetCompressed(false)
-	sent := bt.sender.Send(subChangesRequest)
-	assert.True(t, sent)
-	subChangesResponse := subChangesRequest.Response()
-	assert.Equal(t, subChangesRequest.SerialNumber(), subChangesResponse.SerialNumber())
-
-	// Write a doc that grants user1 access to channel ABC, and doc is also in channel ABC
-	receivedChangesWg.Add(1)
-	revsFinishedWg.Add(1)
-	response := rt.SendAdminRequest("PUT", "/{{.keyspace}}/grantDoc", `{"accessUser":"user1", "accessChannel":"ABC", "channels":["ABC"]}`)
-	RequireStatus(t, response, 201)
-	rt.WaitForPendingChanges()
-
-	// Wait until all expected changes are received by change handler
-	base.WaitWithTimeout(t, &receivedChangesWg, time.Second*5)
-	base.WaitWithTimeout(t, &revsFinishedWg, time.Second*5)
-
-	assert.False(t, nonIntegerSequenceReceived, "Unexpected non-integer sequence seen.")
-
 }
 
 // Start subChanges w/ continuous=true, batchsize=20
@@ -2156,8 +1765,7 @@ func TestRemovedMessageWithAlternateAccess(t *testing.T) {
 		assert.Equal(t, "doc", changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		btcRunner.StartOneshotPull(btc.id)
-		_ = btcRunner.WaitForVersion(btc.id, docID, version)
+		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		version = rt.UpdateDoc(docID, version, `{"channels": ["B"]}`)
 
@@ -2165,8 +1773,7 @@ func TestRemovedMessageWithAlternateAccess(t *testing.T) {
 		assert.Equal(t, docID, changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		btcRunner.StartOneshotPull(btc.id)
-		_ = btcRunner.WaitForVersion(btc.id, docID, version)
+		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		version = rt.UpdateDoc(docID, version, `{"channels": []}`)
 		const docMarker = "docmarker"
@@ -2182,23 +1789,14 @@ func TestRemovedMessageWithAlternateAccess(t *testing.T) {
 		assert.Equal(t, "1-999bcad4aab47f0a8a24bd9d3598060c", changes.Results[1].Changes[0]["rev"])
 		assert.False(t, changes.Results[1].Revoked)
 
-		btcRunner.StartOneshotPull(btc.id)
-		_ = btcRunner.WaitForVersion(btc.id, docMarker, docMarkerVersion)
-
-		changesMsg := btc.getMostRecentChangesMessage()
-
-		var messageBody []any
-		require.NoError(t, changesMsg.ReadJSONBody(&messageBody))
-		require.Len(t, messageBody, 3)
-		require.Len(t, messageBody[0], 4) // Rev 2 of doc, being sent as removal from channel A
-		require.Len(t, messageBody[1], 4) // Rev 3 of doc, being sent as removal from channel B
-		require.Len(t, messageBody[2], 3)
-
-		deletedFlags, err := messageBody[0].([]any)[3].(json.Number).Int64()
-		id := messageBody[0].([]any)[1]
-		require.NoError(t, err)
-		assert.Equal(t, "doc", id)
-		assert.Equal(t, int64(4), deletedFlags)
+		blipChanges := slices.Concat(btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})...)
+		require.Len(t, blipChanges, 3)
+		assert.Equal(t, "doc", blipChanges[0].DocID)
+		assert.Equal(t, uint(4), blipChanges[0].DeletedFlags) // rev 2 of doc, sent as removal from channel A
+		assert.Equal(t, "doc", blipChanges[1].DocID)
+		assert.Equal(t, uint(4), blipChanges[1].DeletedFlags) // rev 3 of doc, sent as removal from channel B
+		assert.Equal(t, "docmarker", blipChanges[2].DocID)
+		assert.Zero(t, blipChanges[2].DeletedFlags)
 	})
 }
 
@@ -2239,8 +1837,7 @@ func TestRemovedMessageWithAlternateAccessAndChannelFilteredReplication(t *testi
 		assert.Equal(t, docID, changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		btcRunner.StartOneshotPull(btc.id)
-		_ = btcRunner.WaitForVersion(btc.id, docID, version)
+		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		version = rt.UpdateDoc(docID, version, `{"channels": ["C"]}`)
 		rt.WaitForPendingChanges()
@@ -2250,12 +1847,11 @@ func TestRemovedMessageWithAlternateAccessAndChannelFilteredReplication(t *testi
 		assert.Equal(t, docID, changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		btcRunner.StartPullSince(btc.id, BlipTesterPullOptions{Channels: "A", Continuous: false})
-		_ = btcRunner.WaitForVersion(btc.id, docID, version)
+		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Channels: "A", Since: "0"})
 
 		_ = rt.UpdateDoc(docID, version, `{"channels": ["B"]}`)
 		markerID := "docmarker"
-		markerVersion := rt.PutDoc(markerID, `{"channels": ["A"]}`)
+		_ = rt.PutDoc(markerID, `{"channels": ["A"]}`)
 		rt.WaitForPendingChanges()
 
 		// Revocation should not be sent over blip, as document is now in user's channels - only marker document should be received
@@ -2263,15 +1859,10 @@ func TestRemovedMessageWithAlternateAccessAndChannelFilteredReplication(t *testi
 		assert.Equal(t, "doc", changes.Results[0].ID)
 		assert.Equal(t, markerID, changes.Results[1].ID)
 
-		btcRunner.StartPullSince(btc.id, BlipTesterPullOptions{Channels: "A", Continuous: false})
-		_ = btcRunner.WaitForVersion(btc.id, markerID, markerVersion)
-
-		changesMsg := btc.getMostRecentChangesMessage()
-		var messageBody []any
-		require.NoError(t, changesMsg.ReadJSONBody(&messageBody))
-		require.Len(t, messageBody, 1)
-		require.Len(t, messageBody[0], 3) // marker doc
-		require.Equal(t, "docmarker", messageBody[0].([]any)[1])
+		blipChanges := slices.Concat(btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Channels: "A", Since: "0"})...)
+		require.Len(t, blipChanges, 1)
+		require.Equal(t, "docmarker", blipChanges[0].DocID)
+		require.Zero(t, blipChanges[0].DeletedFlags)
 	})
 }
 
