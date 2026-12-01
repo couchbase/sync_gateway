@@ -19,7 +19,8 @@ import (
 
 // prefixTestcaseClassnames reads a JUnit XML file, prepends prefix to every
 // testcase/@classname attribute value, and writes the result to output.
-// It is equivalent to: xmlstarlet ed -u '//testcase/@classname' -x 'concat("<prefix>", .)'
+// gotestsum leaves the classname empty for package-level failures such as TestMain,
+// so those get the package path of their testsuite.
 func prefixTestcaseClassnames(input, output, prefix string) error {
 	logger.Debugf("prefixTestcaseClassnames %q -> %q (prefix=%q)", input, output, prefix)
 	data, err := os.ReadFile(input) //nolint:gosec
@@ -29,6 +30,7 @@ func prefixTestcaseClassnames(input, output, prefix string) error {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	var buf bytes.Buffer
 	enc := xml.NewEncoder(&buf)
+	suitePkg := ""
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -37,10 +39,18 @@ func prefixTestcaseClassnames(input, output, prefix string) error {
 		if err != nil {
 			return fmt.Errorf("decode %q: %w", input, err)
 		}
-		if se, ok := tok.(xml.StartElement); ok && se.Name.Local == "testcase" {
+		se, ok := tok.(xml.StartElement)
+		switch {
+		case ok && se.Name.Local == "testsuite":
+			suitePkg = strings.TrimPrefix(xmlAttr(se, "name"), sgModule+"/")
+		case ok && se.Name.Local == "testcase":
 			for i, attr := range se.Attr {
 				if attr.Name.Local == "classname" {
-					se.Attr[i].Value = prefix + attr.Value
+					classname := attr.Value
+					if classname == "" {
+						classname = suitePkg
+					}
+					se.Attr[i].Value = prefix + classname
 					break
 				}
 			}
@@ -88,6 +98,43 @@ func mergeJUnitXML(results []result, output string) {
 	if err := os.WriteFile(output, []byte(b.String()), 0o600); err != nil { //nolint:gosec
 		logger.Fatalf("write merged xml %q: %v", output, err)
 	}
+}
+
+// xmlAttr returns the value of the named attribute of se, or "" if it is absent.
+func xmlAttr(se xml.StartElement, name string) string {
+	for _, attr := range se.Attr {
+		if attr.Name.Local == name {
+			return attr.Value
+		}
+	}
+	return ""
+}
+
+// failuresContainAny returns true if the output of any failed testcase in the JUnit XML file
+// contains one of the given substrings.
+func failuresContainAny(filename string, substrings ...string) (bool, error) {
+	data, err := os.ReadFile(filename) //nolint:gosec
+	if err != nil {
+		return false, fmt.Errorf("read %q: %w", filename, err)
+	}
+	var doc struct {
+		Testcases []struct {
+			Failures []string `xml:"failure"`
+		} `xml:"testsuite>testcase"`
+	}
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return false, fmt.Errorf("parse %q: %w", filename, err)
+	}
+	for _, tc := range doc.Testcases {
+		for _, failure := range tc.Failures {
+			for _, s := range substrings {
+				if strings.Contains(failure, s) {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
 }
 
 // extractTestSuites returns the raw bytes of each <testsuite>...</testsuite> element
