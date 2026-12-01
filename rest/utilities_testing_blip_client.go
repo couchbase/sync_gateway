@@ -1654,7 +1654,8 @@ func changesDocIDs(batches [][]blipChangesRow) []string {
 
 // OneshotPull starts a one-shot pull and blocks until the pull ends, then returns the changes batches of the pull
 // without its caught-up message. The pull ends when Sync Gateway sends the caught-up message (an empty changes message)
-// and the client has every non-revoked doc of the pull at the version in its changes row. Any earlier pull on this
+// and the client has every non-revoked doc of the pull at the version in its changes row, or at a version that dominates
+// it. Any earlier pull on this
 // client must have ended, because the caught-up messages are counted to tell the pulls apart.
 func (btcc *BlipTesterCollectionClient) OneshotPull(options BlipTesterPullOptions) [][]blipChangesRow {
 	btcc.TB().Helper()
@@ -1676,6 +1677,12 @@ func (btcc *BlipTesterCollectionClient) OneshotPull(options BlipTesterPullOption
 			}
 			version, err := row.docVersion()
 			require.NoError(btcc.TB(), err)
+			// handleChanges does not request a version that the client HLV already dominates
+			if !version.CV.IsEmpty() {
+				if hlv := btcc.getHLV(row.DocID); hlv != nil && hlv.DominatesSource(version.CV) {
+					continue
+				}
+			}
 			versions[row.DocID] = version
 		}
 	}
