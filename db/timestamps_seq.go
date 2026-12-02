@@ -342,13 +342,22 @@ func (tm *TimestampsManager) addEntry(ctx context.Context) error {
 	return nil
 }
 
-// FetchTimestampsSeqArray replaces the in-memory array with the timestamps document as it is stored, without an append
-// or a trim. If the document is missing or cannot be parsed, it returns the error and keeps the in-memory array.
+// FetchTimestampsSeqArray replaces the in-memory array with the timestamps document, without the entries above the
+// cluster sequence, and without an append or a trim. If the document cannot be read or parsed, or the sequence cannot
+// be read, it returns the error and keeps the in-memory array.
 func (tm *TimestampsManager) FetchTimestampsSeqArray(ctx context.Context) error {
 	var tsSeqArray TimestampsSeqArray
 	_, err := tm.metadataStore.Get(ctx, tm.metaKeys.TimestampsSeqKey(), &tsSeqArray)
 	if err != nil {
 		return err
+	}
+	lastSeq, err := tm.getSequenceFunc(ctx)
+	if err != nil {
+		return err
+	}
+	// the stored document keeps these entries until addEntry removes them, so that this read path never writes
+	if removed := tsSeqArray.removeInvalidEntries(lastSeq); len(removed) > 0 {
+		base.WarnfCtx(ctx, "Ignored %d timestamp entries with a sequence greater than the current sequence: %+v", len(removed), removed)
 	}
 	tm.updateTimestampsArray(tsSeqArray)
 	return nil
