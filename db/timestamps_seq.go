@@ -147,22 +147,13 @@ func NewTimestampsManager(opts TimestampsMgrOpts) *TimestampsManager {
 	return tm
 }
 
-// purgeInterval returns the interval after which entries are no longer needed. A non-positive client partition window
-// would keep every entry, so DefaultClientPartitionWindow is used instead.
-func (tm *TimestampsManager) purgeInterval() time.Duration {
-	if purgeInterval := tm.purgeIntervalFunc(); purgeInterval > 0 {
-		return purgeInterval
-	}
-	return base.DefaultClientPartitionWindow
-}
-
 // updateFrequency returns the minimum time between two entries: the purge interval split across
 // NumTimestampsEntries, but never less than 10 minutes.
 func (tm *TimestampsManager) updateFrequency() time.Duration {
 	if tm.testUpdateFrequencyOverride != nil {
 		return *tm.testUpdateFrequencyOverride
 	}
-	return max(tm.purgeInterval()/NumTimestampsEntries, time.Minute*10)
+	return max(tm.purgeIntervalFunc()/NumTimestampsEntries, time.Minute*10)
 }
 
 // timestampsCheckInterval is the time between two checks of the in-memory array for a due entry.
@@ -281,7 +272,7 @@ func (tm *TimestampsManager) addEntry(ctx context.Context) error {
 			}
 			timestampsSeqArray.append(lastSeq, now)
 			// trim after the append, so that the new entry counts when the array is trimmed
-			purgeTimestamp := now - int64(tm.purgeInterval()/time.Second)
+			purgeTimestamp := now - int64(tm.purgeIntervalFunc()/time.Second)
 			timestampsSeqArray.trim(purgeTimestamp)
 		}
 

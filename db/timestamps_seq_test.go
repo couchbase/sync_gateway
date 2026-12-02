@@ -318,8 +318,6 @@ func TestTimestampsManagerUpdateFrequency(t *testing.T) {
 		{name: "one hour per entry", purgeInterval: NumTimestampsEntries * time.Hour, expected: time.Hour},
 		// one hour split across NumTimestampsEntries is one minute, below the minimum
 		{name: "minimum", purgeInterval: time.Hour, expected: 10 * time.Minute},
-		{name: "zero window uses the default window", purgeInterval: 0, expected: 12 * time.Hour},
-		{name: "negative window uses the default window", purgeInterval: -5 * time.Second, expected: 12 * time.Hour},
 		{name: "override ignores the minimum", purgeInterval: base.DefaultClientPartitionWindow, override: new(50 * time.Millisecond), expected: 50 * time.Millisecond},
 	}
 	for _, test := range tests {
@@ -546,28 +544,6 @@ func TestTimestampsManagerAddEntry(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, pairs, tsDoc.Timestamps)
 		assert.Equal(t, tsDoc, *tm.timestampsSeqArray.Load())
-	})
-
-	t.Run("non-positive purge interval", func(t *testing.T) {
-		defer cleanupFunc()
-
-		now := time.Now()
-		pairs := GenerateTimestampsSeqPairs(now.Add(-40*24*time.Hour), now.Add(-24*time.Hour), 12*time.Hour, 0)
-		tm.CreateTSDocForTest(t, ctx, TimestampsSeqArray{Timestamps: pairs})
-
-		// the default purge interval is used, so entries older than it are trimmed
-		zeroPurgeOpts := mgrOpts
-		zeroPurgeOpts.purgeIntervalFunc = func() time.Duration { return 0 }
-		zeroPurgeMgr := NewTimestampsManager(zeroPurgeOpts)
-		require.NoError(t, zeroPurgeMgr.addEntry(ctx))
-
-		var tsDoc TimestampsSeqArray
-		_, err = metadataStore.Get(ctx, metaKeys.TimestampsSeqKey(), &tsDoc)
-		require.NoError(t, err)
-		require.Less(t, len(tsDoc.Timestamps), len(pairs)+1, "document must be trimmed")
-		purgeTimestamp := now.Add(-base.DefaultClientPartitionWindow).Unix()
-		assert.LessOrEqual(t, tsDoc.oldestTimestamp(), purgeTimestamp)
-		assert.Greater(t, tsDoc.Timestamps[1].Timestamp, purgeTimestamp, "only one entry at or before the purge timestamp is kept")
 	})
 
 	t.Run("document deleted", func(t *testing.T) {
@@ -1301,34 +1277,6 @@ func TestTimestampsQuietNodeKeepsOtherNodesEntries(t *testing.T) {
 	assert.True(t, slices.ContainsFunc(tsDoc.Timestamps, func(pair TimestampsSeqPair) bool { return pair.Seq == busySeq }),
 		"the busy node's entry at sequence %d must be kept: %+v", busySeq, tsDoc.Timestamps)
 	assert.GreaterOrEqual(t, tsDoc.Timestamps[len(tsDoc.Timestamps)-1].Seq, busySeq, "the quiet node must record the cluster's sequence")
-}
-
-// TestTimestampsNonPositiveClientPartitionWindow makes sure that a client partition window of zero or less is replaced
-// by DefaultClientPartitionWindow, rather than keeping every entry ever added.
-func TestTimestampsNonPositiveClientPartitionWindow(t *testing.T) {
-	const day = 24 * time.Hour
-	for _, window := range []time.Duration{0, -5 * time.Second} {
-		t.Run(window.String(), func(t *testing.T) {
-			db, ctx := SetupTestDBWithOptions(t, DatabaseContextOptions{ClientPartitionWindow: new(window)})
-			defer db.Close(ctx)
-			require.Equal(t, window, db.ClientPartitionWindow())
-			require.Equal(t, base.DefaultClientPartitionWindow, db.TimestampsManager.purgeInterval())
-
-			// one entry a day, starting 10 days before the default window
-			now := time.Now()
-			pairs := GenerateTimestampsSeqPairs(now.Add(-base.DefaultClientPartitionWindow-10*day), now.Add(-day), day, 0)
-			db.TimestampsManager.CreateTSDocForTest(t, ctx, TimestampsSeqArray{Timestamps: pairs})
-
-			require.NoError(t, db.TimestampsManager.addEntry(ctx))
-
-			var tsDoc TimestampsSeqArray
-			_, err := db.MetadataStore.Get(ctx, db.MetadataKeys.TimestampsSeqKey(), &tsDoc)
-			require.NoError(t, err)
-			// the 10 entries older than the start of the window are dropped, and a new entry is added
-			require.Len(t, tsDoc.Timestamps, len(pairs)-10+1)
-			assert.Equal(t, pairs[10:], tsDoc.Timestamps[:len(tsDoc.Timestamps)-1])
-		})
-	}
 }
 
 // TestTimestampsEntryGapAfterStart makes sure that when a node starts shortly after another node added an entry, the

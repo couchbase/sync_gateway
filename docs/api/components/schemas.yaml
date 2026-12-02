@@ -1217,8 +1217,10 @@ Database:
         How long (in seconds) clients can remain offline for without losing replication metadata.
 
         If this is not set, Sync Gateway uses the metadata purge interval of the bucket. If the bucket has no purge interval of its own, Sync Gateway uses the cluster-wide value.
+
+        The minimum value is 3600 (one hour).
       type: integer
-      minimum: 0
+      minimum: 3600
     compact_interval_days:
       description: |-
         The interval between scheduled tombstone compaction runs (in days). This can be a floating point number.

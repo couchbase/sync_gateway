@@ -9,6 +9,7 @@
 package rest
 
 import (
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -71,27 +72,27 @@ func TestTimestampsMissingDocRecreatedOnline(t *testing.T) {
 	require.Len(t, tsDoc.Timestamps, 0)
 }
 
-// TestTimestampsNonPositiveClientPartitionWindow makes sure that with client_partition_window_secs of zero or less,
-// bringing a database online trims the timestamps document by DefaultClientPartitionWindow rather than keeping every
-// entry ever added.
-func TestTimestampsNonPositiveClientPartitionWindow(t *testing.T) {
+// TestClientPartitionWindowBelowMinimum makes sure that a database whose config holds a client_partition_window_secs
+// below the minimum, such as a config saved by an earlier version, runs with MinClientPartitionWindow and trims the
+// timestamps document by it.
+func TestClientPartitionWindowBelowMinimum(t *testing.T) {
 	const day = 24 * time.Hour
-	for _, windowSecs := range []int{0, -5} {
+	for _, windowSecs := range []int{-5, 0, 60} {
 		t.Run(strconv.Itoa(windowSecs), func(t *testing.T) {
+			// RestTester does not validate the database config, which matches loading a saved config from the bucket.
 			rt := NewRestTester(t, &RestTesterConfig{
 				DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{ClientPartitionWindowSecs: new(windowSecs)}},
 			})
 			defer rt.Close()
 			ctx := rt.Context()
-			require.Equal(t, time.Duration(windowSecs)*time.Second, rt.GetDatabase().ClientPartitionWindow())
+			require.Equal(t, base.MinClientPartitionWindow, rt.GetDatabase().ClientPartitionWindow())
 
 			rt.TakeDbOffline()
 
-			// one entry a day, starting 10 days before the default window
+			// one entry a day for 10 days, all older than the window
 			now := time.Now()
-			start := now.Add(-base.DefaultClientPartitionWindow - 10*day)
 			var history db.TimestampsSeqArray
-			for ts := start; !ts.After(now.Add(-day)); ts = ts.Add(day) {
+			for ts := now.Add(-10 * day); !ts.After(now.Add(-day)); ts = ts.Add(day) {
 				history.Timestamps = append(history.Timestamps, db.TimestampsSeqPair{Timestamp: ts.Unix()})
 			}
 			key := rt.GetDatabase().MetadataKeys.TimestampsSeqKey()
@@ -103,9 +104,27 @@ func TestTimestampsNonPositiveClientPartitionWindow(t *testing.T) {
 			var tsDoc db.TimestampsSeqArray
 			_, err := rt.MetadataStore().Get(ctx, key, &tsDoc)
 			require.NoError(t, err)
-			// the 10 entries older than the start of the window are dropped, and a new entry is added
-			require.Len(t, tsDoc.Timestamps, len(history.Timestamps)-10+1)
-			assert.Equal(t, history.Timestamps[10:], tsDoc.Timestamps[:len(tsDoc.Timestamps)-1])
+			// only the newest entry before the start of the window is kept, followed by the new entry
+			require.Len(t, tsDoc.Timestamps, 2)
+			assert.Equal(t, history.Timestamps[len(history.Timestamps)-1], tsDoc.Timestamps[0])
 		})
 	}
+}
+
+// TestClientPartitionWindowValidation makes sure that the REST API rejects a client_partition_window_secs below the
+// minimum when a database is created or its config is updated.
+func TestClientPartitionWindowValidation(t *testing.T) {
+	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+	defer rt.Close()
+
+	minSecs := int(base.MinClientPartitionWindow / time.Second)
+	dbConfig := rt.NewDbConfig()
+	dbConfig.ClientPartitionWindowSecs = new(minSecs - 1)
+	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusBadRequest)
+
+	dbConfig.ClientPartitionWindowSecs = new(minSecs)
+	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
+
+	RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(minSecs - 1)}), http.StatusBadRequest)
+	RequireStatus(t, rt.ReplaceDbConfig("db", dbConfig), http.StatusCreated)
 }

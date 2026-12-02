@@ -1551,7 +1551,15 @@ func dbcOptionsFromConfig(ctx context.Context, sc *ServerContext, config *DbConf
 
 	var clientPartitionWindow *time.Duration
 	if config.ClientPartitionWindowSecs != nil {
-		clientPartitionWindow = new(time.Duration(*config.ClientPartitionWindowSecs) * time.Second)
+		window := time.Duration(*config.ClientPartitionWindowSecs) * time.Second
+		// Database configs are not validated when they are loaded from the bucket, so a config saved by an earlier
+		// version can hold a value below the minimum.
+		if window < base.MinClientPartitionWindow {
+			base.WarnfCtx(ctx, "client_partition_window_secs of %d is below the minimum of %d - using the minimum",
+				*config.ClientPartitionWindowSecs, int(base.MinClientPartitionWindow/time.Second))
+			window = base.MinClientPartitionWindow
+		}
+		clientPartitionWindow = &window
 	}
 
 	bcryptCost := sc.Config.Auth.BcryptCost

@@ -151,13 +151,18 @@ func TestConfigValidation(t *testing.T) {
 			config: `{"databases": {"db":{"compact_interval_days": 0.04}}}`,
 		},
 		{
-			name:   "Client partition window negative",
-			config: `{"databases": {"db":{"client_partition_window_secs": -1}}}`,
-			err:    "minimum value for client_partition_window_secs is: 0",
-		},
-		{
 			name:   "Client partition window zero",
 			config: `{"databases": {"db":{"client_partition_window_secs": 0}}}`,
+			err:    "minimum value for client_partition_window_secs is: 3600",
+		},
+		{
+			name:   "Client partition window below minimum",
+			config: `{"databases": {"db":{"client_partition_window_secs": 3599}}}`,
+			err:    "minimum value for client_partition_window_secs is: 3600",
+		},
+		{
+			name:   "Client partition window minimum",
+			config: `{"databases": {"db":{"client_partition_window_secs": 3600}}}`,
 		},
 	}
 
