@@ -288,7 +288,7 @@ func requireGeneratedDocsCached(t *testing.T, generator string, rapidUpdate bool
 	require.Equal(t, int64(numWrites), stats.DCPCachingCount.Value(), "every document is cached exactly once")
 	require.Equal(t, int64(numWrites), stats.DCPReceivedCount.Value())
 	// time_saved is filled per write after the cache started, so the feed measures a receive latency.
-	require.Positive(t, stats.DCPReceivedTime.Value())
+	base.AssertTimestampGreaterThan(t, stats.DCPReceivedTime.Value(), 0)
 	require.Zero(t, dbContext.DbStats.Cache().NumSkippedSeqs.Value(), "in-order writes must not skip sequences")
 }
 
