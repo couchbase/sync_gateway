@@ -1,7 +1,7 @@
-// Weekly run of couchbase-lite-tests' syncgateway/test_idle_ops.py, which checks that the idle_kv_ops and
+// Weekly run of couchbase-lite-tests' tests/functional/stress/test_idle_ops.py, which checks that the idle_kv_ops and
 // idle_query_ops stats count every KV operation and query an idle Sync Gateway node makes, the way Capella's
 // free tier hibernation check subtracts them from Couchbase Server's kv_ops and n1ql_requests. The test leaves
-// the cluster idle for 1.5 hours, so it is marked standalone and stays out of the per-commit e2e job.
+// the cluster idle for 1.5 hours, so it sits in a stress/ folder and stays out of the per-commit e2e job.
 //
 // It runs through integration-test/e2e/run_e2e_tests.sh like that job does, against Couchbase Server, with every
 // Sync Gateway started with the settings of Capella's free tier bootstrap config. Unlike that job it posts no
@@ -67,9 +67,9 @@ pipeline {
     environment {
         BACKING_STORE = 'cbs'
         START_LOCAL_EXTRA_ARGS = '--capella-pft-bootstrap'
-        // -m standalone selects only the standalone tests, and info logging puts the test's progress and its
-        // count summary into the junit report.
-        PYTEST_EXTRA_ARGS = '-m standalone --cbl-log-level info'
+        // --stress collects only the stress/ folders and -k picks this test out of them. Info logging puts the
+        // test's progress and its count summary into the junit report.
+        PYTEST_EXTRA_ARGS = '--stress -k test_idle_ops --cbl-log-level info'
     }
     stages {
         stage('Checkout Scm') {
