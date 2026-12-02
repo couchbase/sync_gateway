@@ -1556,7 +1556,7 @@ func dbcOptionsFromConfig(ctx context.Context, sc *ServerContext, config *DbConf
 		// version can hold a value below the minimum.
 		if window < base.MinClientPartitionWindow {
 			base.WarnfCtx(ctx, "client_partition_window_secs of %d is below the minimum of %d - using the minimum",
-				*config.ClientPartitionWindowSecs, int(base.MinClientPartitionWindow/time.Second))
+				*config.ClientPartitionWindowSecs, minClientPartitionWindowSecs)
 			window = base.MinClientPartitionWindow
 		}
 		clientPartitionWindow = &window

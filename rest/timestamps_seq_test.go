@@ -128,3 +128,74 @@ func TestClientPartitionWindowValidation(t *testing.T) {
 	RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(minSecs - 1)}), http.StatusBadRequest)
 	RequireStatus(t, rt.ReplaceDbConfig("db", dbConfig), http.StatusCreated)
 }
+
+// TestSavedClientPartitionWindowBelowMinimum makes sure that a database whose saved config holds a
+// client_partition_window_secs below the minimum, such as a config saved by an earlier version, can still be updated.
+// The update raises the saved window to the minimum, but an explicit value below the minimum is still rejected.
+func TestSavedClientPartitionWindowBelowMinimum(t *testing.T) {
+	tests := []struct {
+		name         string
+		startOffline bool
+		update       func(t *testing.T, rt *RestTester)
+	}{
+		{
+			name: "offline",
+			update: func(t *testing.T, rt *RestTester) {
+				RequireStatus(t, rt.SendAdminRequest(http.MethodPost, "/{{.db}}/_offline", ""), http.StatusOK)
+				require.Equal(t, "Offline", rt.GetDBState())
+			},
+		},
+		{
+			name:         "online",
+			startOffline: true,
+			update: func(t *testing.T, rt *RestTester) {
+				RequireStatus(t, rt.SendAdminRequest(http.MethodPost, "/{{.db}}/_online", ""), http.StatusOK)
+				rt.WaitForDBOnline()
+			},
+		},
+		{
+			name: "config update",
+			update: func(t *testing.T, rt *RestTester) {
+				RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(60)}), http.StatusBadRequest)
+				RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{RevsLimit: new(uint32(1000))}), http.StatusCreated)
+			},
+		},
+		{
+			name: "sync function update",
+			update: func(t *testing.T, rt *RestTester) {
+				RequireStatus(t, rt.SendAdminRequest(http.MethodPut, "/{{.keyspace}}/_config/sync", `function(doc) {channel(doc.channels);}`), http.StatusOK)
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+			defer rt.Close()
+			RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
+			if test.startOffline {
+				rt.TakeDbOffline()
+			}
+
+			saveClientPartitionWindowBelowMinimum(t, rt)
+
+			test.update(t, rt)
+
+			sc := rt.ServerContext()
+			var saved DatabaseConfig
+			_, err := sc.BootstrapContext.GetConfig(rt.Context(), rt.Bucket().GetName(), sc.Config.Bootstrap.ConfigGroupID, "db", &saved)
+			require.NoError(t, err)
+			require.NotNil(t, saved.ClientPartitionWindowSecs)
+			assert.Equal(t, minClientPartitionWindowSecs, *saved.ClientPartitionWindowSecs)
+		})
+	}
+}
+
+// saveClientPartitionWindowBelowMinimum writes a client_partition_window_secs below the minimum to the saved config of
+// the database without validation, then reloads the database from it, as a node does after an upgrade.
+func saveClientPartitionWindowBelowMinimum(t *testing.T, rt *RestTester) {
+	updatePersistedConfig(t, rt, "db", func(config *DatabaseConfig) {
+		config.ClientPartitionWindowSecs = new(60)
+	})
+	rt.ServerContext().ForceDbConfigsReload(t, rt.Context())
+	require.Equal(t, base.MinClientPartitionWindow, rt.GetDatabase().ClientPartitionWindow())
+}

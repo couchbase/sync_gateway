@@ -78,6 +78,9 @@ const (
 	// DefaultEnableChannelHistoryCompaction is the default for DbConfig.EnableChannelHistoryCompaction
 	DefaultEnableChannelHistoryCompaction = false
 
+	// minClientPartitionWindowSecs is base.MinClientPartitionWindow in the unit of client_partition_window_secs.
+	minClientPartitionWindowSecs = int(base.MinClientPartitionWindow / time.Second)
+
 	tapFeedType = "tap"
 )
 
@@ -755,6 +758,15 @@ func (dbConfig *DbConfig) validateChanges(ctx context.Context, old DbConfig) err
 	return multiError.ErrorOrNil()
 }
 
+// raiseClientPartitionWindowToMinimum raises a client_partition_window_secs below the minimum to the minimum. A config
+// saved by an earlier version can hold such a value, and it would otherwise fail validation on every update.
+func (dbConfig *DbConfig) raiseClientPartitionWindowToMinimum(ctx context.Context) {
+	if val := dbConfig.ClientPartitionWindowSecs; val != nil && *val < minClientPartitionWindowSecs {
+		base.WarnfCtx(ctx, "client_partition_window_secs of %d is below the minimum of %d - using the minimum", *val, minClientPartitionWindowSecs)
+		dbConfig.ClientPartitionWindowSecs = new(minClientPartitionWindowSecs)
+	}
+}
+
 // validate checks the DbConfig for any invalid or unsupported values and return a http error. If validateReplications is true, return an error if any replications are not valid. Otherwise issue a warning.
 func (dbConfig *DbConfig) validate(ctx context.Context, validateOIDCConfig, validateReplications bool) error {
 	return dbConfig.validateVersion(ctx, base.IsEnterpriseEdition(), validateOIDCConfig, validateReplications)
@@ -770,7 +782,6 @@ func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEditi
 			fmt.Sprintf("%g-%g", db.CompactIntervalMinDays, db.CompactIntervalMaxDays)))
 	}
 
-	minClientPartitionWindowSecs := int(base.MinClientPartitionWindow / time.Second)
 	if val := dbConfig.ClientPartitionWindowSecs; val != nil && *val < minClientPartitionWindowSecs {
 		multiError = multiError.Append(fmt.Errorf(minValueErrorMsg, "client_partition_window_secs", minClientPartitionWindowSecs))
 	}
