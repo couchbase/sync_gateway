@@ -56,7 +56,7 @@ func TestTimestampsDocCreation(t *testing.T) {
 	var tsDoc TimestampsSeqArray
 	_, err = metadataStore.Get(ctx, metaKeys.TimestampsSeqKey(), &tsDoc)
 	require.NoError(t, err)
-	require.Len(t, tsDoc.Timestamps, 0)
+	require.Len(t, tsDoc.Timestamps, 1)
 	assert.Equal(t, tsDoc, *tm.timestampsSeqArray.Load())
 }
 
@@ -363,6 +363,7 @@ func TestTimestampsManagerGetPurgeSequenceAfterTrims(t *testing.T) {
 
 	clock := newTestClock(clockStart)
 	var seq atomic.Uint64
+	seq.Store(100)
 	// a purge interval of NumTimestampsEntries hours gives an update frequency of one hour
 	tm := NewTimestampsManager(TimestampsMgrOpts{
 		metadataStore:     testBucket.GetMetadataStore(),
@@ -373,9 +374,8 @@ func TestTimestampsManagerGetPurgeSequenceAfterTrims(t *testing.T) {
 		dbName:            t.Name(),
 	})
 
-	// the first call on a new database writes the empty in-memory array
 	require.NoError(t, tm.addEntry(ctx))
-	require.True(t, tm.timestampsSeqArray.Load().isEmpty())
+	require.False(t, tm.timestampsSeqArray.Load().isEmpty())
 	assert.Equal(t, uint64(0), tm.GetPurgeSequence(ctx))
 
 	// one entry every hour, from clockStart (seq 100) to clockStart + NumTimestampsEntries hours
@@ -1229,7 +1229,7 @@ func TestTimestampsManagerClockSkew(t *testing.T) {
 		clockB.Set(clockStart.Add(-5 * time.Hour))
 		require.NoError(t, nodeB.addEntry(ctx))
 		tsDoc := getTimestampsDoc(t, ctx, metadataStore, metaKeys)
-		assert.Len(t, tsDoc.Timestamps, 1)
+		assert.Len(t, tsDoc.Timestamps, 2)
 		assert.Equal(t, tsDoc, *nodeB.timestampsSeqArray.Load())
 
 		// node B jumps forward past node A, and now node A is the one that adds nothing
@@ -1238,7 +1238,7 @@ func TestTimestampsManagerClockSkew(t *testing.T) {
 		clockA.Set(clockStart.Add(4 * time.Hour))
 		require.NoError(t, nodeA.addEntry(ctx))
 		tsDoc = getTimestampsDoc(t, ctx, metadataStore, metaKeys)
-		assert.Len(t, tsDoc.Timestamps, 2)
+		assert.Len(t, tsDoc.Timestamps, 3)
 		assert.Equal(t, tsDoc, *nodeA.timestampsSeqArray.Load())
 	})
 
@@ -1312,9 +1312,9 @@ func TestTimestampsManagerStop(t *testing.T) {
 	require.NotPanics(t, func() { tm.Stop(ctx) })
 }
 
-// TestTimestampsManagerIsRunningForTest makes sure that IsRunningForTest is false before Start and after Stop, and that
+// TestTimestampsManagerIsRunning makes sure that IsRunning is false before Start and after Stop, and that
 // it can be called while Start runs on another goroutine, as it does when a database comes online asynchronously.
-func TestTimestampsManagerIsRunningForTest(t *testing.T) {
+func TestTimestampsManagerIsRunning(t *testing.T) {
 	ctx := t.Context()
 	testBucket := base.GetTestBucket(t)
 	defer testBucket.Close(ctx)
@@ -1326,17 +1326,17 @@ func TestTimestampsManagerIsRunningForTest(t *testing.T) {
 		getSequenceFunc:   func(context.Context) (uint64, error) { return 0, nil },
 		dbName:            t.Name(),
 	})
-	require.False(t, tm.IsRunningForTest())
+	require.False(t, tm.IsRunning())
 
 	startErr := make(chan error)
 	go func() { startErr <- tm.Start(ctx) }()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.True(c, tm.IsRunningForTest())
+		assert.True(c, tm.IsRunning())
 	}, 10*time.Second, time.Millisecond)
 	require.NoError(t, <-startErr)
 
 	tm.Stop(ctx)
-	require.False(t, tm.IsRunningForTest())
+	require.False(t, tm.IsRunning())
 }
 
 // TestTimestampsManagerStartCorruptDoc makes sure that Start resets a timestamps document that can't be parsed to an
@@ -1404,9 +1404,9 @@ func TestTimestampsDatabaseRecordsSequence(t *testing.T) {
 		var tsDoc TimestampsSeqArray
 		_, err = db.MetadataStore.Get(ctx, key, &tsDoc)
 		require.NoError(t, err)
-		// Start creates the document without an entry, so there is one entry per document
-		require.Len(t, tsDoc.Timestamps, i+1)
-		assert.GreaterOrEqual(t, tsDoc.Timestamps[i].Seq, doc.Sequence)
+		// Start creates the document with an entry, so there is one entry per document
+		require.Len(t, tsDoc.Timestamps, i+2)
+		assert.GreaterOrEqual(t, tsDoc.Timestamps[i+1].Seq, doc.Sequence)
 		assert.True(t, slices.IsSortedFunc(tsDoc.Timestamps, func(a, b TimestampsSeqPair) int {
 			return cmp.Compare(a.Seq, b.Seq)
 		}), "sequences must not decrease: %+v", tsDoc.Timestamps)
@@ -1623,6 +1623,29 @@ func TestTimestampsRecorderSurvivesError(t *testing.T) {
 	}
 }
 
+// setNowFuncForTest replaces the clock of the TimestampsManager. Call it before Start, because the background task
+// reads the clock without a lock.
+func (tm *TimestampsManager) setNowFuncForTest(nowFunc func() time.Time) {
+	tm.nowFunc = nowFunc
+}
+
+// setupTimestampsTestDB creates an online test database whose TimestampsManager uses nowFunc, from Start onwards.
+func setupTimestampsTestDB(t *testing.T, tb base.Bucket, opts DatabaseContextOptions, nowFunc func() time.Time) (*Database, context.Context) {
+	AddOptionsFromEnvironmentVariables(&opts)
+	if opts.Scopes == nil {
+		opts.Scopes = GetScopesOptions(t, tb, 1)
+	}
+	ctx := base.TestCtx(t)
+	dbCtx, err := NewDatabaseContext(ctx, "db", tb, false, opts)
+	require.NoError(t, err)
+	dbCtx.TimestampsManager.setNowFuncForTest(nowFunc)
+	ctx = dbCtx.AddDatabaseLogContext(ctx)
+	require.NoError(t, dbCtx.StartOnlineProcesses(ctx))
+	db, err := CreateDatabase(dbCtx)
+	require.NoError(t, err)
+	return db, addDatabaseAndTestUserContext(ctx, db)
+}
+
 // CreateTSDocForTest writes tsArray to the timestamps document, replacing any existing content.
 func (tm *TimestampsManager) CreateTSDocForTest(t *testing.T, ctx context.Context, tsArray TimestampsSeqArray) {
 	t.Helper()
@@ -1712,14 +1735,14 @@ func TestTimestampsManagerKVIdleOps(t *testing.T) {
 // TestTimestampsDatabaseCompactsChannelHistory makes sure that a document write removes the channel history that
 // ended at or before the purge sequence, and keeps the history that is newer than the purge interval.
 func TestTimestampsDatabaseCompactsChannelHistory(t *testing.T) {
-	clock := newTestClock(clockStart)
 	// a purge interval of NumTimestampsEntries hours gives an update frequency of one hour
 	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
-	db, ctx := SetupTestDBWithOptions(t, DatabaseContextOptions{
+	// start one update interval early: Start writes an entry with sequence 0, which must not block the entry at clockStart
+	clock := newTestClock(clockStart.Add(-time.Hour))
+	db, ctx := setupTimestampsTestDB(t, base.GetTestBucket(t), DatabaseContextOptions{
 		ClientPartitionWindow:          &purgeInterval,
-		TestTimestampsNowFunc:          clock.Now,
 		EnableChannelHistoryCompaction: true,
-	})
+	}, clock.Now)
 	defer db.Close(ctx)
 	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
 	_, err := collection.UpdateSyncFun(ctx, channels.DocChannelsSyncFunction)
@@ -1758,13 +1781,16 @@ func TestTimestampsDatabaseCompactsChannelHistory(t *testing.T) {
 	}
 
 	// clockStart: remove A, then record the entry that covers the removal
+	clock.Set(clockStart)
 	doc := update(Body{"channels": []string{"B"}})
 	removedA := doc.Sequence
 	require.ElementsMatch(t, []string{"A"}, historyNames(doc))
 	require.NoError(t, tm.addEntry(ctx))
-	entryAtStart := tm.timestampsSeqArray.Load().Timestamps
-	require.Len(t, entryAtStart, 1)
-	require.GreaterOrEqual(t, entryAtStart[0].Seq, removedA)
+	// Timestamps[0] is the entry that Start wrote at clockStart - 1h
+	timestamps := tm.timestampsSeqArray.Load().Timestamps
+	require.Len(t, timestamps, 2)
+	entryAtClockStart := timestamps[1]
+	require.GreaterOrEqual(t, entryAtClockStart.Seq, removedA)
 
 	// clockStart + 1h: remove B, after the first entry. The allocator releases its unused sequences 1.5s after it
 	// reserves them, so a write an hour later gets a sequence above the first entry.
@@ -1772,7 +1798,7 @@ func TestTimestampsDatabaseCompactsChannelHistory(t *testing.T) {
 	clock.Advance(time.Hour)
 	doc = update(Body{"channels": []string{}})
 	removedB := doc.Sequence
-	require.Greater(t, removedB, entryAtStart[0].Seq)
+	require.Greater(t, removedB, entryAtClockStart.Seq)
 	require.ElementsMatch(t, []string{"A", "B"}, historyNames(doc))
 
 	// one entry every hour, up to one hour before the first entry is a purge interval old
@@ -1783,6 +1809,7 @@ func TestTimestampsDatabaseCompactsChannelHistory(t *testing.T) {
 	clock.Advance(-time.Hour)
 
 	t.Run("no history is compacted before the entries cover the purge interval", func(t *testing.T) {
+		// the oldest entry is still Start's entry, so the purge sequence is 0
 		require.Equal(t, uint64(0), tm.GetPurgeSequence(ctx))
 		doc := update(Body{"val": 1})
 		assert.ElementsMatch(t, []string{"A", "B"}, historyNames(doc))
@@ -1793,7 +1820,8 @@ func TestTimestampsDatabaseCompactsChannelHistory(t *testing.T) {
 	t.Run("history removed before the oldest entry is compacted", func(t *testing.T) {
 		clock.Set(clockStart.Add(purgeInterval))
 		require.NoError(t, tm.addEntry(ctx))
-		require.Equal(t, entryAtStart[0].Seq, tm.GetPurgeSequence(ctx))
+		// the trim drops Start's entry, so entryAtClockStart is now the oldest entry
+		require.Equal(t, entryAtClockStart.Seq, tm.GetPurgeSequence(ctx))
 		doc := update(Body{"val": 2})
 		assert.ElementsMatch(t, []string{"B"}, historyNames(doc))
 		assert.False(t, hasChannel(doc, "A"), "channel A must be removed from doc.Channels")
@@ -1816,11 +1844,10 @@ func TestTimestampsDatabaseCompactsChannelHistory(t *testing.T) {
 func TestTimestampsDatabaseCompactionDisabled(t *testing.T) {
 	clock := newTestClock(clockStart)
 	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
-	db, ctx := SetupTestDBWithOptions(t, DatabaseContextOptions{
+	db, ctx := setupTimestampsTestDB(t, base.GetTestBucket(t), DatabaseContextOptions{
 		ClientPartitionWindow:          &purgeInterval,
-		TestTimestampsNowFunc:          clock.Now,
 		EnableChannelHistoryCompaction: false,
-	})
+	}, clock.Now)
 	defer db.Close(ctx)
 	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
 	_, err := collection.UpdateSyncFun(ctx, channels.DocChannelsSyncFunction)
@@ -1862,7 +1889,6 @@ func TestTimestampsDatabaseImportBeforeStart(t *testing.T) {
 	}
 	opts := DatabaseContextOptions{
 		ClientPartitionWindow:          &purgeInterval,
-		TestTimestampsNowFunc:          clock.Now,
 		EnableChannelHistoryCompaction: true,
 		Scopes:                         scopes,
 	}
@@ -1870,7 +1896,7 @@ func TestTimestampsDatabaseImportBeforeStart(t *testing.T) {
 
 	// a running node removes channel A twice, and the timestamps document has an entry a purge interval old that covers
 	// the second removal. Adding A again moves its first period to the channel set history.
-	runningDB, runningCtx := SetupTestDBForBucketWithOptions(t, tb.NoCloseClone(), opts)
+	runningDB, runningCtx := setupTimestampsTestDB(t, tb.NoCloseClone(), opts, clock.Now)
 	defer runningDB.Close(runningCtx)
 	runningCollection, runningCtx := GetSingleDatabaseCollectionWithUser(runningCtx, t, runningDB)
 	const docID = "doc1"
@@ -1895,6 +1921,7 @@ func TestTimestampsDatabaseImportBeforeStart(t *testing.T) {
 	ctx := base.TestCtx(t)
 	startingDBCtx, err := NewDatabaseContext(ctx, "db", tb.NoCloseClone(), false, opts)
 	require.NoError(t, err)
+	startingDBCtx.TimestampsManager.setNowFuncForTest(clock.Now)
 	ctx = startingDBCtx.AddDatabaseLogContext(ctx)
 	defer startingDBCtx.Close(ctx)
 	startingDB, err := CreateDatabase(startingDBCtx)
