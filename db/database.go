@@ -233,7 +233,6 @@ type DatabaseContextOptions struct {
 	ConfigPrincipals                 *ConfigPrincipals
 	TestPurgeIntervalOverride        *time.Duration    // If set, use this value for db.GetMetadataPurgeInterval - test seam to force specific purge interval for tests
 	TestVersionPruningWindowOverride *time.Duration    // If set, use this value for db.GetVersionPruningWindow - test seam to force specific pruning window for tests
-	TestTimestampsNowFunc            func() time.Time  // If set, the clock of the TimestampsManager - test seam to control the purge sequence
 	LoggingConfig                    *base.DbLogConfig // Per-database log configuration
 	MaxConcurrentChangesBatches      *int              // Maximum number of changes batches to process concurrently per replication
 	MaxConcurrentRevs                *int              // Maximum number of revs to process concurrently per replication
@@ -649,8 +648,7 @@ func NewDatabaseContext(ctx context.Context, dbName string, bucket base.Bucket, 
 		getSequenceFunc: func(ctx context.Context) (uint64, error) {
 			return base.GetCounter(ctx, idleMetadataStore, dbContext.MetadataKeys.SyncSeqKey())
 		},
-		dbName:  dbContext.Name,
-		nowFunc: options.TestTimestampsNowFunc,
+		dbName: dbContext.Name,
 	}
 	dbContext.TimestampsManager = NewTimestampsManager(timestampsMgrOpts)
 

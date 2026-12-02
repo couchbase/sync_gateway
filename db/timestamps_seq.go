@@ -108,6 +108,15 @@ type PurgeIntervalFunc func() time.Duration
 // that other nodes added.
 type GetSequenceFunc func(ctx context.Context) (uint64, error)
 
+// timestampsManagerState is the lifecycle state of a TimestampsManager.
+type timestampsManagerState int32
+
+const (
+	timestampsManagerCreated timestampsManagerState = iota // Start has not finished
+	timestampsManagerRunning                               // Start started the background task
+	timestampsManagerStopped                               // Stop ran, before or after Start
+)
+
 // TimestampsManager maintains the timestamps document in the metadata store, and keeps an in-memory copy of it.
 type TimestampsManager struct {
 	timestampsSeqArray          atomic.Pointer[TimestampsSeqArray]
@@ -118,8 +127,7 @@ type TimestampsManager struct {
 	nowFunc                     func() time.Time
 	backgroundTasks             []BackgroundTask
 	terminator                  chan bool
-	started                     base.AtomicBool // set once Start has added the background task, so that tests can read it without a lock
-	stopped                     base.AtomicBool
+	state                       atomic.Int32 // a timestampsManagerState
 	dbName                      string
 	testUpdateFrequencyOverride *time.Duration
 	testCheckIntervalOverride   *time.Duration
@@ -220,13 +228,13 @@ func (tm *TimestampsManager) Start(ctx context.Context) error {
 		return err
 	}
 	tm.backgroundTasks = append(tm.backgroundTasks, bgt)
-	tm.started.Set(true)
+	// a Stop that ran first keeps the manager stopped
+	tm.state.CompareAndSwap(int32(timestampsManagerCreated), int32(timestampsManagerRunning))
 	return nil
 }
 
 func (tm *TimestampsManager) Stop(ctx context.Context) {
-
-	if !tm.stopped.CompareAndSwap(false, true) {
+	if timestampsManagerState(tm.state.Swap(int32(timestampsManagerStopped))) == timestampsManagerStopped {
 		base.WarnfCtx(ctx, "TimestampsManager already stopped")
 		return
 	}
@@ -234,6 +242,11 @@ func (tm *TimestampsManager) Stop(ctx context.Context) {
 	close(tm.terminator)
 
 	waitForBGTCompletion(ctx, BGTCompletionMaxWait, tm.backgroundTasks, tm.dbName)
+}
+
+// IsRunning returns true if Start started the background task and Stop has not run.
+func (tm *TimestampsManager) IsRunning() bool {
+	return timestampsManagerState(tm.state.Load()) == timestampsManagerRunning
 }
 
 // addEntry writes the in-memory array if the timestamps document is missing, without removing invalid entries. Otherwise
@@ -251,6 +264,14 @@ func (tm *TimestampsManager) addEntry(ctx context.Context) error {
 		var timestampsSeqArray TimestampsSeqArray
 		if current == nil {
 			newVal := tm.timestampsSeqArray.Load()
+			// build a new array rather than append to newVal, which concurrent GetPurgeSequence calls can read
+			if newVal.isEmpty() {
+				seq, err := tm.getSequenceFunc(ctx)
+				if err != nil {
+					return nil, nil, false, err
+				}
+				newVal = &TimestampsSeqArray{Timestamps: []TimestampsSeqPair{{Seq: seq, Timestamp: now}}}
+			}
 			newValBytes, marshalErr = base.JSONMarshal(newVal)
 			return newValBytes, nil, false, marshalErr
 		}
@@ -314,9 +335,9 @@ func (tm *TimestampsManager) addEntry(ctx context.Context) error {
 	return nil
 }
 
-// LoadTimestampsSeqArray replaces the in-memory array with the timestamps document as it is stored, without an append
+// FetchTimestampsSeqArray replaces the in-memory array with the timestamps document as it is stored, without an append
 // or a trim. If the document is missing or cannot be parsed, it returns the error and keeps the in-memory array.
-func (tm *TimestampsManager) LoadTimestampsSeqArray(ctx context.Context) error {
+func (tm *TimestampsManager) FetchTimestampsSeqArray(ctx context.Context) error {
 	var tsSeqArray TimestampsSeqArray
 	_, err := tm.metadataStore.Get(ctx, tm.metaKeys.TimestampsSeqKey(), &tsSeqArray)
 	if err != nil {
@@ -330,11 +351,13 @@ func (tm *TimestampsManager) LoadTimestampsSeqArray(ctx context.Context) error {
 // If the array is empty, it loads the timestamps document first. It returns 0 if the oldest entry is newer than the
 // start of the purge interval, or if the array is still empty.
 func (tm *TimestampsManager) GetPurgeSequence(ctx context.Context) uint64 {
-	if tm.timestampsSeqArray.Load().isEmpty() {
-		err := tm.LoadTimestampsSeqArray(ctx)
+	seqArray := tm.timestampsSeqArray.Load()
+	if seqArray.isEmpty() {
+		err := tm.FetchTimestampsSeqArray(ctx)
 		if err != nil {
 			base.WarnfCtx(ctx, "Error loading timestamps sequence from DB: %v", err)
 		}
+		seqArray = tm.timestampsSeqArray.Load()
 	}
-	return tm.timestampsSeqArray.Load().purgeSequence(tm.purgeTimestamp(tm.nowFunc().Unix()))
+	return seqArray.purgeSequence(tm.purgeTimestamp(tm.nowFunc().Unix()))
 }
