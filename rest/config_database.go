@@ -129,11 +129,11 @@ func MergeDatabaseConfigWithDefaults(sc *StartupConfig, dbConfig *DbConfig) (*Db
 	return defaultDbConfig, nil
 }
 
-// setRuntimeClientPartitionWindow sets the window that the database uses when the config does not set one.
+// setRuntimeClientPartitionWindow sets client_partition_window_secs to the window that the database uses. This differs
+// from the config when the config does not set one, or when a config saved by an earlier version sets one below the
+// minimum.
 func setRuntimeClientPartitionWindow(config *DbConfig, database *db.DatabaseContext) {
-	if config.ClientPartitionWindowSecs == nil {
-		config.ClientPartitionWindowSecs = new(int(database.ClientPartitionWindow().Seconds()))
-	}
+	config.ClientPartitionWindowSecs = new(int(database.ClientPartitionWindow().Seconds()))
 }
 
 // DefaultDbConfig provides a DbConfig with all the default values populated. Used with MergeDatabaseConfigWithDefaults

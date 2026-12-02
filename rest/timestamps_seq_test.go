@@ -190,11 +190,62 @@ func TestSavedClientPartitionWindowBelowMinimum(t *testing.T) {
 	}
 }
 
+// TestSavedClientPartitionWindowBelowMinimumConfigResponse makes sure that, for a database whose saved config holds a
+// client_partition_window_secs below the minimum, the database config reports the saved value, and the runtime config
+// reports the minimum, which is the window that the database uses.
+func TestSavedClientPartitionWindowBelowMinimumConfigResponse(t *testing.T) {
+	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+	defer rt.Close()
+	RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
+	saveClientPartitionWindowBelowMinimum(t, rt)
+
+	tests := []struct {
+		name     string
+		path     string
+		expected int
+		window   func(t *testing.T, body []byte) *int
+	}{
+		{name: "database config", path: "/{{.db}}/_config", expected: savedClientPartitionWindowSecs},
+		{name: "database config with include_runtime", path: "/{{.db}}/_config?include_runtime=true", expected: minClientPartitionWindowSecs},
+		{
+			name:     "server config with include_runtime",
+			path:     "/_config?include_runtime=true",
+			expected: minClientPartitionWindowSecs,
+			window: func(t *testing.T, body []byte) *int {
+				var serverCfg RunTimeServerConfigResponse
+				require.NoError(t, base.JSONUnmarshal(body, &serverCfg))
+				require.NotNil(t, serverCfg.Databases["db"])
+				return serverCfg.Databases["db"].ClientPartitionWindowSecs
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resp := rt.SendAdminRequest(http.MethodGet, test.path, "")
+			RequireStatus(t, resp, http.StatusOK)
+			var window *int
+			if test.window != nil {
+				window = test.window(t, resp.BodyBytes())
+			} else {
+				var cfg DbConfig
+				require.NoError(t, base.JSONUnmarshal(resp.BodyBytes(), &cfg))
+				window = cfg.ClientPartitionWindowSecs
+			}
+			require.NotNil(t, window)
+			assert.Equal(t, test.expected, *window)
+		})
+	}
+}
+
+// savedClientPartitionWindowSecs is the client_partition_window_secs below the minimum that
+// saveClientPartitionWindowBelowMinimum saves.
+const savedClientPartitionWindowSecs = 60
+
 // saveClientPartitionWindowBelowMinimum writes a client_partition_window_secs below the minimum to the saved config of
 // the database without validation, then reloads the database from it, as a node does after an upgrade.
 func saveClientPartitionWindowBelowMinimum(t *testing.T, rt *RestTester) {
 	updatePersistedConfig(t, rt, "db", func(config *DatabaseConfig) {
-		config.ClientPartitionWindowSecs = new(60)
+		config.ClientPartitionWindowSecs = new(savedClientPartitionWindowSecs)
 	})
 	rt.ServerContext().ForceDbConfigsReload(t, rt.Context())
 	require.Equal(t, base.MinClientPartitionWindow, rt.GetDatabase().ClientPartitionWindow())

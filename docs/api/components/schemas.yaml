@@ -1218,7 +1218,7 @@ Database:
 
         If this is not set, Sync Gateway uses the metadata purge interval of the bucket. If the bucket has no purge interval of its own, Sync Gateway uses the cluster-wide value.
 
-        The minimum value is 3600 (one hour).
+        The minimum value is 3600 (one hour). A config saved by an earlier version of Sync Gateway can hold a lower value. Sync Gateway then uses 3600, and the config shows the lower value only when `include_runtime` is false.
       type: integer
       minimum: 3600
     compact_interval_days:
