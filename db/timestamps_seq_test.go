@@ -1892,6 +1892,59 @@ func TestTimestampsDatabaseImportBeforeStart(t *testing.T) {
 		"an import before Start must remove channel A from the channel set history: %+v", stored.ChannelSetHistory)
 }
 
+// TestTimestampsPurgeSequenceBeforeStartIgnoresRolledBackEntries makes sure that a write before Start does not use a
+// timestamps entry with a sequence above the cluster sequence, for example after the sequence counter rolled back.
+func TestTimestampsPurgeSequenceBeforeStartIgnoresRolledBackEntries(t *testing.T) {
+	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
+	tb := base.GetTestBucket(t)
+	defer tb.Close(base.TestCtx(t))
+	scopes := GetScopesOptions(t, tb, 1)
+	for _, scope := range scopes {
+		for name := range scope.Collections {
+			scope.Collections[name] = CollectionOptions{Sync: new(channels.DocChannelsSyncFunction)}
+		}
+	}
+	opts := DatabaseContextOptions{
+		ClientPartitionWindow:          &purgeInterval,
+		EnableChannelHistoryCompaction: true,
+		Scopes:                         scopes,
+	}
+	AddOptionsFromEnvironmentVariables(&opts)
+
+	// a database that is not started yet, as during startup when the import feed runs before Start
+	ctx := base.TestCtx(t)
+	dbCtx, err := NewDatabaseContext(ctx, "db", tb.NoCloseClone(), false, opts)
+	require.NoError(t, err)
+	ctx = dbCtx.AddDatabaseLogContext(ctx)
+	defer dbCtx.Close(ctx)
+	database, err := CreateDatabase(dbCtx)
+	require.NoError(t, err)
+	collection, ctx := GetSingleDatabaseCollectionWithUser(addDatabaseAndTestUserContext(ctx, database), t, database)
+
+	// an expired entry far above the cluster sequence, as the timestamps document keeps it after the counter rolls back
+	const rolledBackSeq = 1000
+	database.TimestampsManager.CreateTSDocForTest(t, ctx, TimestampsSeqArray{Timestamps: []TimestampsSeqPair{
+		{Seq: rolledBackSeq, Timestamp: time.Now().Add(-purgeInterval - time.Hour).Unix()},
+	}})
+
+	const docID = "doc1"
+	revID, _, err := collection.Put(ctx, docID, Body{"channels": []string{"A", "B"}})
+	require.NoError(t, err)
+	_, doc, err := collection.Put(ctx, docID, Body{"channels": []string{"B"}, BodyRev: revID})
+	require.NoError(t, err)
+	require.Less(t, doc.Sequence, uint64(rolledBackSeq), "precondition: the removal of A must be below the rolled back entry")
+
+	lastSeq, err := base.GetCounter(ctx, database.MetadataStore, database.MetadataKeys.SyncSeqKey())
+	require.NoError(t, err)
+	assert.LessOrEqual(t, database.TimestampsManager.GetPurgeSequence(ctx), lastSeq,
+		"the purge sequence must not be above the cluster sequence")
+
+	stored, err := collection.GetDocument(ctx, docID, DocUnmarshalAll)
+	require.NoError(t, err)
+	assert.True(t, slices.ContainsFunc(stored.ChannelSet, func(entry ChannelSetEntry) bool { return entry.Name == "A" && entry.End != 0 }),
+		"the fresh removal of channel A must stay in the channel set: %+v", stored.ChannelSet)
+}
+
 // TestTimestampsManagerStartAddEntryError makes sure that if the addEntry in Start fails, the purge sequence comes from
 // the timestamps document without a wait for the next check of the background task.
 func TestTimestampsManagerStartAddEntryError(t *testing.T) {
