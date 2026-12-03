@@ -2012,7 +2012,8 @@ func NewBypassChannelCacheForTest(_ testing.TB, queryHandler ChannelQueryHandler
 // the type rather than merely hold it: a type assertion, and a closure whose result type is the
 // concrete cache. An accessor cannot stand in for either.
 // watermarkObservingChannelCache passes everything through to its channel cache, and after each raise of the high
-// cache sequence calls observe with the result, on the goroutine that raised it.
+// cache sequence calls observe with the sequence raised to, on the goroutine that raised it. It passes seq rather than
+// reading the watermark back, as another worker can raise it further in between and that advance would go unseen.
 type watermarkObservingChannelCache struct {
 	ChannelCache
 	observe func(watermark uint64)
@@ -2020,7 +2021,7 @@ type watermarkObservingChannelCache struct {
 
 func (c *watermarkObservingChannelCache) updateHighCacheSequence(seq uint64) {
 	c.ChannelCache.updateHighCacheSequence(seq)
-	c.observe(c.ChannelCache.GetHighCacheSequence())
+	c.observe(seq)
 }
 
 // NewWatermarkObservingChannelCacheForTest wraps a channel cache so a test sees every watermark advance: observe runs
