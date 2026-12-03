@@ -988,6 +988,38 @@ func TestDispatchStats(t *testing.T) {
 	assert.Positive(t, stats.DispatchAdmissionWaitTime.Value(), "time spent waiting")
 }
 
+// TestDispatchHeadAgeAfterIdle covers when a run becomes the head: a run cut while the tracker is empty is the head
+// from its cut, not from the last time a retire moved the head. Otherwise the first run after an idle spell would
+// report the whole spell as its age. Rather than wait out a spell, the cache's clock starts an hour back with the
+// head marked just after that start, which is how a cache whose last retire was an hour ago looks. The bound is half
+// that hour, far from both the correct age and the wrong one, so a coarse clock can't make it flaky.
+func TestDispatchHeadAgeAfterIdle(t *testing.T) {
+	const idle = time.Hour
+	hold := make(chan struct{})
+	tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+		c.SetInitTimeForTest(t, time.Now().Add(-idle))
+		c.headSince.Store(1) // nanoseconds since initTime: the head last moved just after the start, an hour ago
+		c.SetDispatchRunHookForTest(t, func(uint64) {
+			<-hold
+		})
+	})
+	// Release the held worker before Stop waits for it, should the test fail first.
+	releaseRun := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(releaseRun)
+	c := tc.cache
+	stats := c.db.DbStats.Cache()
+
+	c.processEntry(tc.ctx, tc.docEntry(1))
+	require.Eventually(t, func() bool { return stats.DispatchWorkersBusy.Value() == 1 }, 10*time.Second, time.Millisecond,
+		"the worker must be held on the run")
+	c.updateStats(tc.ctx)
+	assert.Less(t, stats.DispatchHeadAge.Value(), (idle / 2).Nanoseconds(),
+		"a run cut into an empty tracker is the head from its cut, not from the last retire an hour ago")
+
+	releaseRun()
+	c.WaitForDispatchForTest(t)
+}
+
 // TestDispatchBackpressureLogs covers logging a spell of waiting for tracker room: once when it starts, not again for
 // a second hold waiting in the same spell, and once when it ends after the quiet period.
 func TestDispatchBackpressureLogs(t *testing.T) {
