@@ -304,9 +304,8 @@ func (h *fuzzHarness) resetSkippedRemoved() {
 	h.skippedRemoved = nil
 }
 
-// takeSkippedRemoved returns the removals reported since the last reset, in release order. Runs are released in ticket
-// order and a run removes its late sequences in release order, but workers report concurrently, so the reports
-// interleave across runs. A stable sort by ticket restores release order.
+// takeSkippedRemoved returns the removals reported since the last reset, in release order. Reports from concurrent
+// workers interleave across runs, and a stable sort by ticket restores release order.
 func (h *fuzzHarness) takeSkippedRemoved() []fuzzRemoval {
 	h.skippedLock.Lock()
 	defer h.skippedLock.Unlock()
@@ -1116,10 +1115,9 @@ func TestFuzzHarnessDeterministic(t *testing.T) {
 	}
 }
 
-// TestFuzzWorkerCountMatches is T1: a script must leave the cache in the same state whether one dispatch worker caches
-// every run, in ticket order, or eight cache them concurrently. Each run's checks, including the per-advance T2, hold
-// in both; this compares the outcomes, so a difference that only order can make (an entry a cache ends up without, a
-// notification or feed entry lost or doubled) shows up even where no single check pins it.
+// TestFuzzWorkerCountMatches is T1: a script must leave the cache in the same state with one dispatch worker as with
+// eight. Comparing the outcomes catches a difference only concurrency can make (an entry missing, a notification or
+// feed entry lost or doubled) even where no single check pins it.
 func TestFuzzWorkerCountMatches(t *testing.T) {
 	base.SetUpTestLogging(t, base.LevelWarn, base.KeyAll)
 	env := newFuzzEnv(t)

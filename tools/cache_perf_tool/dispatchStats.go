@@ -24,10 +24,8 @@ import (
 	"github.com/couchbase/sync_gateway/db"
 )
 
-// dispatchStatsColumns are the columns of the -dispatchStatsFile CSV, one row per second. They cover what the pressure
-// runs look at: how fast sequences are cached, how far caching is behind ordering and why (runs in flight, the
-// queue, the head run's age, busy workers, waits for tracker room), whether ordering is falling back on skips and
-// late arrivals, and what memory and GC are doing.
+// dispatchStatsColumns are the columns of the -dispatchStatsFile CSV, one row per second: caching rate, how far and
+// why caching is behind ordering, skips and late arrivals, and memory and GC.
 var dispatchStatsColumns = []string{
 	"timestamp",
 	"dcp_received_count",

@@ -23,13 +23,9 @@ import (
 	"github.com/couchbase/sync_gateway/testing/require"
 )
 
-// TestChangesFeedSendsEverySequenceOnce is a feed-level gap and duplicate detector for concurrent caching. Documents
-// in one, two or three of a user's channels are written out of order, with so little room in pending that most gaps
-// are skipped and their sequences then arrive late, and eight dispatch workers cache them. A continuous changes feed
-// on the user's channels must send every document, and send each once.
-//
-// The one duplicate tolerated is a document in more than one of the feed's channels: a late sequence's late-log
-// entries become visible one channel at a time, so a feed reading between two of them sends it twice.
+// TestChangesFeedSendsEverySequenceOnce checks a continuous feed sends every document once with eight dispatch
+// workers. Documents in one to three of the user's channels are written out of order, with so little room in pending
+// that most arrive late. The one duplicate tolerated is a late document in two of the feed's channels (CBG-6123).
 func TestChangesFeedSendsEverySequenceOnce(t *testing.T) {
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyChanges, base.KeyCache)
 
@@ -115,13 +111,9 @@ func TestChangesFeedSendsEverySequenceOnce(t *testing.T) {
 	t.Logf("%d of %d documents sent twice to the multi-channel feed (CBG-6123)", tolerated, numDocs)
 }
 
-// TestLateSequenceSentOnceToMultiChannelFeed reproduces CBG-6123 deterministically. Caching a late sequence appends it
-// to each of its channels' late logs in turn, and a feed reads each channel's late log in turn without waiting for
-// the appends to finish. A feed pulling both channels that reads between the two appends sends the sequence from the
-// first channel, then from the second on its next read.
-//
-// The test plays the caching side by appending to each late log itself, at the point the race needs. A fix that
-// changes how a late sequence is published to its channels changes those two steps with it.
+// TestLateSequenceSentOnceToMultiChannelFeed reproduces CBG-6123. A late sequence is appended to each channel's late
+// log in turn, so a feed on both channels reading between the appends sends it once from each. The test appends to
+// the late logs itself, so a fix to how a late sequence is published changes those steps too.
 func TestLateSequenceSentOnceToMultiChannelFeed(t *testing.T) {
 	t.Skip("TODO: CBG-6123 - a late sequence becomes visible in its channels' late logs one at a time")
 
