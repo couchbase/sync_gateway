@@ -1118,6 +1118,7 @@ func TestLateSequenceBehindBacklog(t *testing.T) {
 	// 3-6 took the four tickets from firstTicket, and 1 the one after.
 	assert.Equal(t, firstTicket+4, removedBy[1], "1 must leave the skipped list from its own run")
 	assert.False(t, c.WasSkipped(1))
+	assert.False(t, c.lateInFlight.contains(1), "1 leaves the in-flight set once its run has cached it")
 	assert.True(t, tc.channelCacheHolds(t, "A", 1), "1 is cached")
 	assert.Equal(t, uint64(6), c.channelCache.GetHighCacheSequence(), "watermark")
 }
@@ -1162,6 +1163,8 @@ func TestDuplicateOfInFlightLateSequenceIgnored(t *testing.T) {
 	c.WaitForDispatchForTest(t)
 	assert.Equal(t, int32(1), removals.Load(), "1 leaves the skipped list once")
 	assert.False(t, c.WasSkipped(1))
+	// A sequence left in the in-flight set would stay there for the life of the cache.
+	assert.False(t, c.lateInFlight.contains(1), "1 leaves the in-flight set once its run has cached it")
 }
 
 // TestDispatchBackpressureManyWriters covers the capacity wait under many concurrent ordering holds, with the
@@ -1221,4 +1224,35 @@ func TestDispatchBackpressureManyWriters(t *testing.T) {
 	for i, e := range entries {
 		assert.Equal(t, uint64(lastSeq-len(entries)+i+1), e.Sequence, "channel A holds the newest sequences, in order")
 	}
+}
+
+// TestDispatchWorkersCacheConcurrently covers the worker count: the cache must start as many workers as its options
+// ask for, here the default. Each run is held until that many runs are being cached at once, so a cache running fewer
+// workers would leave the later runs queued and never reach the count. Results alone can't show this, as one worker
+// caches the same entries as many.
+func TestDispatchWorkersCacheConcurrently(t *testing.T) {
+	const workers = DefaultDispatchWorkers
+	release := make(chan struct{})
+	var inRun atomic.Int32
+	tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+		c.SetDispatchLimitsForTest(t, 1, 16)
+		c.SetDispatchRunHookForTest(t, func(uint64) {
+			inRun.Add(1)
+			<-release
+		})
+	})
+	// Release the held workers before Stop waits for them, should the test fail first.
+	releaseRuns := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseRuns)
+	c := tc.cache
+
+	// Each sequence arrives in order, so each is released and cut as a run of its own.
+	for seq := uint64(1); seq <= workers; seq++ {
+		c.processEntry(tc.ctx, tc.docEntry(seq))
+	}
+	require.Eventually(t, func() bool { return inRun.Load() == workers }, 10*time.Second, time.Millisecond,
+		"every worker must be caching a run at once")
+	releaseRuns()
+	c.WaitForDispatchForTest(t)
+	assert.Equal(t, uint64(workers), c.channelCache.GetHighCacheSequence(), "watermark")
 }
