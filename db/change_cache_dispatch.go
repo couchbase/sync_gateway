@@ -166,8 +166,8 @@ func (c *changeCache) _dispatchReleased(ctx context.Context) {
 // head and then reads admitWaiters, so either this check sees the room or the worker sees the waiter and broadcasts,
 // and as it broadcasts under c.lock, the waiter is already in Wait.
 //
-// A call that has to wait counts as one admission wait however many times it is woken before there is room: another
-// hold can take the room a retire freed, and the wake-ups are an implementation detail, not backpressure.
+// A call that has to wait counts as one admission wait however often it is woken, as another hold can take the room
+// a retire freed.
 // Callers must hold c.lock.
 func (c *changeCache) _waitForRoom(ctx context.Context) bool {
 	c.admitWaiters.Add(1)
@@ -378,25 +378,18 @@ func (c *changeCache) wakeAdmitWaiters() {
 	c.admitCond.Broadcast()
 }
 
-// markHead records that the tracker's head run became the oldest in flight now, for headAge. It stores the time since
-// initTime rather than the wall clock: time.Since reads the monotonic clock, so an NTP correction or a manual clock
-// change can't make the head age negative or jump.
+// markHead records that the tracker's head run became the oldest in flight now, for headAge. It stores the monotonic
+// time since initTime, so a wall clock change can't make the head age negative or jump.
 func (c *changeCache) markHead() {
 	c.headSince.Store(time.Since(c.initTime).Nanoseconds())
 }
 
-// headAge is how long the tracker's head run has held the watermark back, given inFlight runs. A run becomes the head
-// in one of two ways, and both call markHead:
-//   - a retire moves the head past the runs before it, and
-//   - the run is cut while the tracker is empty, so it is the head as soon as it is issued.
-//
-// Only the first would leave the age counting from the last retire, however long ago: after an hour idle, the next
-// run would report an hour-old head the moment it was cut, and the first run of all would have no time to count
-// from. Zero with nothing in flight.
-//
-// A stored zero is a real mark, not an unset one: a run cut within the clock's first tick after initTime stores 0,
-// which a coarse clock makes likely. It needs no unset check, because a run in flight always has a mark:
-// the cut that issued the first of them marked under c.lock, which stats readers hold too.
+// headAge is how long the tracker's head run has held the watermark back, given inFlight runs; zero with nothing in
+// flight. A run becomes the head when a retire moves the head to it or when it is cut into an empty tracker, and both
+// call markHead: without the second, the first run after an idle spell would report the whole spell as its age.
+// A stored zero is a real mark, from a cut in the clock's first tick after initTime, which a coarse clock makes
+// likely. Runs in flight always have a mark, set under c.lock by the cut into the empty tracker; stats readers hold
+// c.lock too.
 func (c *changeCache) headAge(inFlight uint64) time.Duration {
 	if inFlight == 0 {
 		return 0
@@ -415,9 +408,8 @@ func (c *changeCache) _updateDispatchStats() {
 	stats.DispatchRunsInFlight.Set(int64(inFlight))
 	stats.DispatchQueueDepth.Set(int64(len(c.dispatchQueue)))
 	stats.DispatchHeadAge.Set(c.headAge(inFlight).Nanoseconds())
-	// Everything below nextSequence has been released or skipped, so the watermark trails nextSequence-1 by what is
-	// still in c.released, on the queue or with a worker. It never passes nextSequence-1; the guard covers a cache
-	// that hasn't seen a sequence yet, whose nextSequence can be 0.
+	// The watermark never passes nextSequence-1; the guard covers a cache that hasn't seen a sequence yet, whose
+	// nextSequence can be 0.
 	var lag uint64
 	if watermark := c.channelCache.GetHighCacheSequence(); c.nextSequence > watermark+1 {
 		lag = c.nextSequence - 1 - watermark
