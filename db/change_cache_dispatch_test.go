@@ -886,9 +886,8 @@ func requireClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	}, 10*time.Second, time.Millisecond, msg)
 }
 
-// requireAdmissionWaits waits until n waits for tracker room have started and the hold that started the last one is in
-// admitCond.Wait. admitWaiters alone isn't enough, as it is raised before the wait is counted and logged; but a hold
-// keeps c.lock until it is in Wait, so a count read under the lock is complete, logging included.
+// requireAdmissionWaits waits until n waits for tracker room have started and the last is in admitCond.Wait. A hold
+// keeps c.lock until it is in Wait, so a count read under the lock includes the wait's logging.
 func requireAdmissionWaits(t *testing.T, c *changeCache, n int64, msg string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
@@ -1037,11 +1036,9 @@ func TestDispatchStats(t *testing.T) {
 	assert.Positive(t, stats.DispatchAdmissionWaitTime.Value(), "time spent waiting")
 }
 
-// TestDispatchHeadAgeAfterIdle covers when a run becomes the head: a run cut while the tracker is empty is the head
-// from its cut, not from the last time a retire moved the head. Otherwise the first run after an idle spell would
-// report the whole spell as its age. Rather than wait out a spell, the cache's clock starts an hour back with the
-// head marked just after that start, which is how a cache whose last retire was an hour ago looks. The bound is half
-// that hour, far from both the correct age and the wrong one, so a coarse clock can't make it flaky.
+// TestDispatchHeadAgeAfterIdle covers a run cut into an empty tracker, which is the head from its cut, not from the
+// last retire. The cache's clock starts an hour back with the head marked just after, as after an hour idle. The
+// bound is half that hour, far from both the right age and the wrong one, so a coarse clock can't make it flaky.
 func TestDispatchHeadAgeAfterIdle(t *testing.T) {
 	const idle = time.Hour
 	hold := make(chan struct{})
