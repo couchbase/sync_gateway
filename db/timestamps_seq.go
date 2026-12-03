@@ -112,9 +112,18 @@ type GetSequenceFunc func(ctx context.Context) (uint64, error)
 type timestampsManagerState int32
 
 const (
-	timestampsManagerCreated timestampsManagerState = iota // Start has not finished
-	timestampsManagerRunning                               // Start started the background task
-	timestampsManagerStopped                               // Stop ran, before or after Start
+	timestampsManagerCreated  timestampsManagerState = iota // Start has not finished
+	timestampsManagerRunning                                // Start started the background task
+	timestampsManagerStopping                               // Stop is waiting for the background task to finish
+	timestampsManagerStopped                                // Stop finished, before or after Start
+)
+
+// atomic.Pointer compares addresses, so every Store and CompareAndSwap of TimestampsManager.state must use these variables
+var (
+	stateCreated  = timestampsManagerCreated
+	stateRunning  = timestampsManagerRunning
+	stateStopping = timestampsManagerStopping
+	stateStopped  = timestampsManagerStopped
 )
 
 // TimestampsManager maintains the timestamps document in the metadata store, and keeps an in-memory copy of it.
@@ -127,7 +136,7 @@ type TimestampsManager struct {
 	nowFunc                     func() time.Time
 	backgroundTasks             []BackgroundTask
 	terminator                  chan bool
-	state                       atomic.Int32 // a timestampsManagerState
+	state                       atomic.Pointer[timestampsManagerState]
 	dbName                      string
 	testUpdateFrequencyOverride *time.Duration
 	testCheckIntervalOverride   *time.Duration
@@ -162,6 +171,7 @@ func NewTimestampsManager(opts TimestampsMgrOpts) *TimestampsManager {
 		tm.nowFunc = time.Now
 	}
 	tm.timestampsSeqArray.Store(&TimestampsSeqArray{Timestamps: []TimestampsSeqPair{}})
+	tm.state.Store(&stateCreated)
 	return tm
 }
 
@@ -229,12 +239,14 @@ func (tm *TimestampsManager) Start(ctx context.Context) error {
 	}
 	tm.backgroundTasks = append(tm.backgroundTasks, bgt)
 	// a Stop that ran first keeps the manager stopped
-	tm.state.CompareAndSwap(int32(timestampsManagerCreated), int32(timestampsManagerRunning))
+	tm.state.CompareAndSwap(&stateCreated, &stateRunning)
 	return nil
 }
 
 func (tm *TimestampsManager) Stop(ctx context.Context) {
-	if timestampsManagerState(tm.state.Swap(int32(timestampsManagerStopped))) == timestampsManagerStopped {
+	// Created is tried first: Start can move Created to Running between the two swaps, but never Running back to Created
+	if !tm.state.CompareAndSwap(&stateCreated, &stateStopping) &&
+		!tm.state.CompareAndSwap(&stateRunning, &stateStopping) {
 		base.WarnfCtx(ctx, "TimestampsManager already stopped")
 		return
 	}
@@ -242,11 +254,12 @@ func (tm *TimestampsManager) Stop(ctx context.Context) {
 	close(tm.terminator)
 
 	waitForBGTCompletion(ctx, BGTCompletionMaxWait, tm.backgroundTasks, tm.dbName)
+	tm.state.Store(&stateStopped)
 }
 
-// IsRunning returns true if Start started the background task and Stop has not run.
+// IsRunning returns true if Start started the background task and Stop has not started.
 func (tm *TimestampsManager) IsRunning() bool {
-	return timestampsManagerState(tm.state.Load()) == timestampsManagerRunning
+	return tm.state.Load() == &stateRunning
 }
 
 // addEntry writes the in-memory array if the timestamps document is missing, without removing invalid entries. Otherwise
@@ -363,7 +376,7 @@ func (tm *TimestampsManager) GetPurgeSequence(ctx context.Context) uint64 {
 	seqArray := tm.timestampsSeqArray.Load()
 	if seqArray.isEmpty() {
 		err := tm.FetchTimestampsSeqArray(ctx)
-		if err != nil {
+		if err != nil && !base.IsDocNotFoundError(err) {
 			base.WarnfCtx(ctx, "Error loading timestamps sequence from DB: %v", err)
 		}
 		seqArray = tm.timestampsSeqArray.Load()
