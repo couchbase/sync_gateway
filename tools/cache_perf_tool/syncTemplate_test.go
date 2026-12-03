@@ -186,13 +186,23 @@ func TestGeneratedDocsReachChannelCaches(t *testing.T) {
 	for _, generator := range []string{generatorTemplate, generatorMarshal} {
 		for _, rapidUpdate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("generator=%s,rapidUpdate=%t", generator, rapidUpdate), func(t *testing.T) {
-				requireGeneratedDocsCached(t, generator, rapidUpdate)
+				requireGeneratedDocsCached(t, generator, rapidUpdate, db.ChangeCacheDispatchOptions{})
 			})
 		}
 	}
 }
 
-func requireGeneratedDocsCached(t *testing.T, generator string, rapidUpdate bool) {
+// TestGeneratedDocsReachChannelCachesUnderPressure is the end-to-end check with the -trackerCapacity and
+// -slowRunEvery settings the pressure runs use: a tracker of two runs, and every third run slowed, so the DCP worker
+// waits for tracker room throughout. Every document must still reach its channel caches.
+func TestGeneratedDocsReachChannelCachesUnderPressure(t *testing.T) {
+	requireGeneratedDocsCached(t, generatorTemplate, true, db.ChangeCacheDispatchOptions{
+		TrackerCapacity: 2,
+		RunHook:         slowRunHook(3, time.Millisecond),
+	})
+}
+
+func requireGeneratedDocsCached(t *testing.T, generator string, rapidUpdate bool, dispatchOpts db.ChangeCacheDispatchOptions) {
 	const (
 		chansPerDoc = 3
 		totalChans  = 7 // wraps mid-document, and 3 and 7 are coprime so every start is reached
@@ -201,7 +211,7 @@ func requireGeneratedDocsCached(t *testing.T, generator string, rapidUpdate bool
 	)
 	ctx := t.Context()
 
-	bucket, err := rosmar.OpenBucket(rosmar.InMemoryURL, "cachePerfTool"+generator+strconv.FormatBool(rapidUpdate), rosmar.CreateOrOpen)
+	bucket, err := rosmar.OpenBucket(rosmar.InMemoryURL, "cachePerfTool"+generator+strconv.FormatBool(rapidUpdate)+strconv.FormatUint(dispatchOpts.TrackerCapacity, 10), rosmar.CreateOrOpen)
 	require.NoError(t, err)
 	t.Cleanup(func() { bucket.Close(ctx) })
 	cacheOpts := db.DefaultCacheOptions()
@@ -213,7 +223,7 @@ func requireGeneratedDocsCached(t *testing.T, generator string, rapidUpdate bool
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { dbContext.Close(ctx) })
-	dbContext.StartChangeCache(t, ctx)
+	dbContext.StartChangeCacheWithDispatchOptions(t, ctx, dispatchOpts)
 	for i := range totalChans {
 		require.NoError(t, dbContext.InitChannel(ctx, t, "test-"+strconv.Itoa(i)))
 	}
