@@ -326,14 +326,7 @@ func TestBackgroundManagerStartTimePreservedOnJoin(t *testing.T) {
 	err = mgr1.UpdateStatusClusterAware(ctx)
 	require.NoError(t, err)
 
-	err = mgr1.Stop(ctx)
-	require.NoError(t, err)
-
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Contains(c, []BackgroundProcessState{BackgroundProcessStateStopped, BackgroundProcessStateCompleted}, mgr1.GetRunState())
-	}, 5*time.Second, 100*time.Millisecond)
-
-	WaitForBackgroundManagerHeartbeatDocRemoval(t, mgr1)
+	synchronousStop(t, mgr1)
 
 	process2 := &MockProcess{}
 	mgr2 := &BackgroundManager[MockProcessOptions]{

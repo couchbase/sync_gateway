@@ -1095,14 +1095,14 @@ func WaitForBackgroundManagerHeartbeatDocRemoval[O any](t testing.TB, mgr *Backg
 	}, sgtest.GetBackgroundManagerStatusTransitionTimeout(t), 10*time.Millisecond)
 }
 
-// synchronousStop stops a BackgroundManager and waits for it to reach a terminal state and finish its terminal status
-// write, or fails the test. Stop only signals the process, so call this before closing the bucket.
+// synchronousStop stops a BackgroundManager and waits for it to reach a terminal state, release its heartbeat doc and
+// finish its terminal status write, or fails the test. Stop only signals the process, so call this before closing the bucket.
 func synchronousStop[O any](t testing.TB, mgr *BackgroundManager[O]) {
 	t.Helper()
 	ctx := base.TestCtx(t)
 	require.NoError(t, mgr.Stop(ctx))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.True(c, isBackgroundManagerStopped(mgr.GetRunState()), "BackgroundManager %s did not stop, state: %s", mgr.GetName(), mgr.GetRunState())
+		assert.True(c, isBackgroundManagerFinished(ctx, mgr), "BackgroundManager %s did not finish, state: %s", mgr.GetName(), mgr.GetRunState())
 		// Best effort in multi node mode: the status doc is shared, so another node's terminal write can satisfy
 		// this before this node's write lands.
 		rawStatus, err := mgr.GetStatus(ctx)
@@ -1115,8 +1115,6 @@ func synchronousStop[O any](t testing.TB, mgr *BackgroundManager[O]) {
 		}
 		assert.True(c, isBackgroundManagerStopped(status.State), "BackgroundManager %s persisted status did not stop: %s", mgr.GetName(), string(rawStatus))
 	}, sgtest.GetBackgroundManagerStatusTransitionTimeout(t), 10*time.Millisecond)
-	// In single node mode the heartbeat doc removal is the last write of the terminal status update.
-	WaitForBackgroundManagerHeartbeatDocRemoval(t, mgr)
 }
 
 // GetState returns the current process state. This method lets response types embedding

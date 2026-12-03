@@ -870,7 +870,7 @@ func (context *DatabaseContext) BucketIfOpen() (base.Bucket, bool) {
 }
 
 // stopBackgroundManagers stops any running BackgroundManager.
-// Returns a list of StoppableBackgroundManager it signalled to stop.
+// Returns the StoppableBackgroundManagers that ran on this node, except those that failed to stop.
 func (dbCtx *DatabaseContext) stopBackgroundManagers(ctx context.Context) (stopped []StoppableBackgroundManager) {
 	// Nil-check each typed pointer before adding to the interface slice to avoid the
 	// nil-pointer-wrapped-in-interface pitfall.
@@ -894,9 +894,16 @@ func (dbCtx *DatabaseContext) stopBackgroundManagers(ctx context.Context) (stopp
 		managers = append(managers, dbCtx.MetadataMigrationManager)
 	}
 	for _, manager := range managers {
-		if !isBackgroundManagerStopped(manager.GetRunState()) && manager.Stop(ctx) == nil {
-			stopped = append(stopped, manager)
+		state := manager.GetRunState()
+		// Never ran on this node. Another node may own the heartbeat doc, so waiting on it could block for its whole run.
+		if state == "" {
+			continue
 		}
+		if !isBackgroundManagerStopped(state) && manager.Stop(ctx) != nil {
+			continue
+		}
+		// A run that already finished may still be deleting its heartbeat doc, so it is waited on too.
+		stopped = append(stopped, manager)
 	}
 	return stopped
 }
@@ -912,7 +919,7 @@ func waitForBackgroundManagersToStop(ctx context.Context, waitTimeMax time.Durat
 		case <-timeout.C:
 			runningBackgroundManagerNames := ""
 			for _, bgManager := range bgManagers {
-				if !isBackgroundManagerStopped(bgManager.GetRunState()) {
+				if !isBackgroundManagerFinished(ctx, bgManager) {
 					runningBackgroundManagerNames += fmt.Sprintf(" %s", bgManager.GetName())
 				}
 			}
@@ -921,8 +928,7 @@ func waitForBackgroundManagersToStop(ctx context.Context, waitTimeMax time.Durat
 		case <-time.After(retryInterval):
 			stoppedServices := 0
 			for _, bgManager := range bgManagers {
-				state := bgManager.GetRunState()
-				if isBackgroundManagerStopped(state) {
+				if isBackgroundManagerFinished(ctx, bgManager) {
 					stoppedServices += 1
 				}
 			}
@@ -940,6 +946,12 @@ func waitForBackgroundManagersToStop(ctx context.Context, waitTimeMax time.Durat
 
 func isBackgroundManagerStopped(state BackgroundProcessState) bool {
 	return state == BackgroundProcessStateStopped || state == BackgroundProcessStateCompleted || state == BackgroundProcessStateError || state == ""
+}
+
+// isBackgroundManagerFinished returns true once the manager has stopped and released its heartbeat doc, so that a
+// new run can start.
+func isBackgroundManagerFinished(ctx context.Context, mgr StoppableBackgroundManager) bool {
+	return isBackgroundManagerStopped(mgr.GetRunState()) && mgr.isHeartbeatReleased(ctx)
 }
 
 // waitForBGTCompletion waits for all the background tasks to finish.
