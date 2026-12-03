@@ -2026,10 +2026,9 @@ func (c *watermarkObservingChannelCache) updateHighCacheSequence(seq uint64) {
 	c.observe(c.ChannelCache.GetHighCacheSequence())
 }
 
-// NewWatermarkObservingChannelCacheForTest wraps a channel cache so that a test sees every watermark advance as it
-// happens: observe runs on the dispatch worker that published it, after the watermark is raised and before the
-// retired runs' changes are notified. Pass the result to the change cache's Init. observe runs without the change
-// cache's lock, possibly on several workers at once.
+// NewWatermarkObservingChannelCacheForTest wraps a channel cache so a test sees every watermark advance: observe runs
+// on the publishing worker, after the raise and before the notify, without the change cache's lock and possibly on
+// several workers at once. Pass the result to the change cache's Init.
 func NewWatermarkObservingChannelCacheForTest(_ testing.TB, cache ChannelCache, observe func(watermark uint64)) ChannelCache {
 	return &watermarkObservingChannelCache{ChannelCache: cache, observe: observe}
 }

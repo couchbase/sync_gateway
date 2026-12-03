@@ -110,9 +110,8 @@ type fuzzAdvance struct {
 	snaps     map[string]*fuzzCacheSnapshot
 }
 
-// refreshAdvanceCandidates records the sequences of each document's newest delivered revision, which are the ones an
-// advance's check looks at. Call it after every change to what has been delivered. Workers load the list atomically,
-// which orders its contents before their reads; the model itself is never read off the harness goroutine.
+// refreshAdvanceCandidates records the sequences of each document's newest delivered revision, which an advance's
+// check looks at. Call it after every delivery. Workers load the list atomically and never read the model itself.
 func (h *fuzzHarness) refreshAdvanceCandidates() {
 	var seqs []uint64
 	for docIndex := range h.model.revs {
@@ -123,10 +122,9 @@ func (h *fuzzHarness) refreshAdvanceCandidates() {
 	h.advanceCandidates.Store(&seqs)
 }
 
-// observeWatermark records an advance of the watermark for checkAdvances, which checks it on the harness goroutine.
-// It runs on the dispatch worker that published the watermark, so it reads only what has its own lock. The skipped
-// list is read before the caches: a late sequence leaves it only after its run has cached it, so a sequence found not
-// skipped is already in every cache the snapshot then reads.
+// observeWatermark records an advance of the watermark for checkAdvances. It runs on the publishing dispatch worker,
+// so it reads only what has its own lock. The skipped list is read before the caches: a late sequence leaves it only
+// once cached, so a sequence found not skipped is in every cache the snapshot then reads.
 func (h *fuzzHarness) observeWatermark(watermark uint64) {
 	adv := fuzzAdvance{watermark: watermark, skipped: map[uint64]bool{}}
 	for _, seq := range *h.advanceCandidates.Load() {
@@ -140,10 +138,9 @@ func (h *fuzzHarness) observeWatermark(watermark uint64) {
 	h.advances = append(h.advances, adv)
 }
 
-// checkAdvances is T2: I1 as it stood at every watermark advance since the last check, rather than only once the
-// cache has gone quiet. A changes feed reads up to the watermark as soon as it moves, so everything processed at or
-// below it must be in the caches at that moment, while other runs are still being cached. Processed here means at or
-// below the watermark and not skipped.
+// checkAdvances is T2: I1 at every watermark advance since the last check, not only once the cache is quiet. A feed
+// reads up to the watermark as soon as it moves, so everything at or below it and not skipped must be in the caches
+// then, while other runs are still being cached.
 func (h *fuzzHarness) checkAdvances() {
 	h.t.Helper()
 	for _, adv := range h.takeAdvances() {
@@ -339,12 +336,10 @@ func (h *fuzzHarness) lateAdds(ev *fuzzEvent, arrived []fuzzRemoval) map[string]
 
 // applyLateAdds applies one delivery's late adds to a channel's late log model, and returns the new model.
 //
-// Runs are cached concurrently, so adds from different runs can land in the log in either order; only the adds of one
-// run land in release order. Which entries the purge keeps doesn't depend on that order, though: a new entry has no
-// listener yet, and the purge drops from the front by listeners and length alone. So the purge is run on the adds by
-// position, which says how many survive, and they are the last that many to land: the tail of the cache's log. That
-// tail is accepted if some interleaving of the runs could have ended with it: each run's entries in it appear in run
-// order and are the last of that run's adds. With one worker, runs land in ticket order and this is the exact check.
+// Runs are cached concurrently, so only one run's adds are sure to land in release order. A new entry has no listener
+// and the purge drops from the front by listeners and length alone, so running it on the adds in any order gives how
+// many survive, as the tail of the log. The tail is accepted if some interleaving of the runs could end with it: each
+// run's entries in run order, and the last of that run's adds. With one worker this is the exact check.
 func (h *fuzzHarness) applyLateAdds(ev *fuzzEvent, name string, log []fuzzLateEntry, adds []fuzzRemoval) []fuzzLateEntry {
 	h.t.Helper()
 	type slot struct {

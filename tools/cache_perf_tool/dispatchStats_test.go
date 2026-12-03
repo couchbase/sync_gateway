@@ -63,9 +63,8 @@ func TestSlowRunHook(t *testing.T) {
 	assert.Less(t, time.Since(start), delay, "run 4 doesn't wait")
 }
 
-// TestLoadStepThrottlesWriters checks the -loadStepAfter pause reaches the flat-out writers: with a pause of 50ms, a
-// writer can make at most a handful of writes in 200ms, where unthrottled it makes thousands. Only the upper bound is
-// checked, as a slow machine makes fewer writes, never more.
+// TestLoadStepThrottlesWriters checks the -loadStepAfter pause reaches the flat-out writers: with a 50ms pause a writer
+// makes a handful of writes in 200ms. Only the upper bound is checked, as a slow machine makes fewer, never more.
 func TestLoadStepThrottlesWriters(t *testing.T) {
 	recorder := newStreamRecorder()
 	dcp := &dcpDataGen{
