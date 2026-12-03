@@ -877,8 +877,12 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 	// for a sequence pushed to skippedSeqs after that check.
 	if sequence < c.nextSequence {
 		// A late sequence leaves skippedSeqs only once its run is cached, so one already released is still in
-		// skippedSeqs until then, and in lateInFlight from its release.
-		if !c.WasSkipped(sequence) || c.lateInFlight.contains(sequence) {
+		// skippedSeqs until then, and in lateInFlight from its release. lateInFlight is read first because the worker
+		// removes from the two without c.lock, skippedSeqs first: read the other way round, the worker could empty
+		// both between the reads, and the duplicate would find the sequence skipped and not in flight. Read this way,
+		// a sequence not in flight was either never released, as ordering adds under c.lock, or has already left
+		// skippedSeqs.
+		if c.lateInFlight.contains(sequence) || !c.WasSkipped(sequence) {
 			base.DebugfCtx(ctx, base.KeyCache, "  Ignoring duplicate of #%d", sequence)
 			return
 		} else {

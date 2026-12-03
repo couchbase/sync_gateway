@@ -146,17 +146,23 @@ func (h *fuzzHarness) observeWatermark(watermark uint64) {
 // below the watermark and not skipped.
 func (h *fuzzHarness) checkAdvances() {
 	h.t.Helper()
-	h.advanceLock.Lock()
-	advances := h.advances
-	h.advances = nil
-	h.advanceLock.Unlock()
-	for _, adv := range advances {
+	for _, adv := range h.takeAdvances() {
 		h.checkProcessedCached("T2", adv.watermark+1, func(seq uint64) bool {
 			skipped, recorded := adv.skipped[seq]
 			// A sequence the advance didn't record was delivered later, and says nothing about this advance.
 			return skipped || !recorded
 		}, adv.snaps, fmt.Sprintf("as the watermark advanced to %d", adv.watermark))
 	}
+}
+
+// takeAdvances returns the advances recorded since the last call and clears them, so the workers can record more
+// while they are checked.
+func (h *fuzzHarness) takeAdvances() []fuzzAdvance {
+	h.advanceLock.Lock()
+	defer h.advanceLock.Unlock()
+	advances := h.advances
+	h.advances = nil
+	return advances
 }
 
 // checkProcessedCached checks that every document's newest delivered revision below bound that isSkipped doesn't

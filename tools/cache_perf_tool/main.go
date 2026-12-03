@@ -29,6 +29,7 @@ import (
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
 	"github.com/couchbase/sync_gateway/db"
+	"github.com/couchbase/sync_gateway/db/dispatchtracker"
 	"github.com/couchbaselabs/rosmar"
 	"github.com/felixge/fgprof"
 )
@@ -62,7 +63,7 @@ func main() {
 	starChannelFeeds := flag.Int("starChannelFeeds", 0, "Number of changes feeds watching only the \"*\" channel, reading the star cache on every wake. Implies -starChannel. Used only for DCP mode.")
 	generator := flag.String("generator", generatorTemplate, "How DCP mode builds each document's _sync: \""+generatorTemplate+"\" fills per-write values into pre-marshalled templates, allocating only the value the feed receives; \""+generatorMarshal+"\" marshals every document from scratch. The marshal generator's garbage is collected in the same process as the cache, so it lowers measured throughput; use it to measure what templates save.")
 	dispatchWorkers := flag.Int("dispatchWorkers", 0, "Number of change cache dispatch workers, which add released sequences to the channel caches. 0 (the default) keeps the cache's default.")
-	trackerCapacity := flag.Uint64("trackerCapacity", 0, "Change cache tracker capacity, in runs of sequences in flight between ordering and the channel caches. A power of two; values below the production minimum of 1024 are allowed, so the tracker fills under modest load. 0 (the default) sizes it as production does.")
+	trackerCapacity := flag.Uint64("trackerCapacity", 0, fmt.Sprintf("Change cache tracker capacity, in runs of sequences in flight between ordering and the channel caches. A power of two no larger than %d; values below the production minimum of %d are allowed, so the tracker fills under modest load. 0 (the default) sizes it as production does.", dispatchtracker.MaxCapacity, dispatchtracker.MinCapacity))
 	slowRunEvery := flag.Uint64("slowRunEvery", 0, "Make every Nth dispatch run wait -slowRunDelay before it is cached, standing in for a slow channel cache insert. 0 (the default) slows none.")
 	slowRunDelay := flag.Duration("slowRunDelay", 50*time.Millisecond, "How long each run picked by -slowRunEvery waits before it is cached.")
 	loadStepAfter := flag.Duration("loadStepAfter", 0, "Once the writers are running, write flat out for this long, then pause every writer for -loadStepDelay before each write, so the offered write rate drops. 0 (the default) keeps writing flat out. Requires -writeDelay 0. Used only for DCP mode.")
@@ -146,8 +147,10 @@ func main() {
 	if *dispatchWorkers < 0 {
 		log.Fatalf("Invalid number of dispatch workers: %d", *dispatchWorkers)
 	}
-	if *trackerCapacity != 0 && *trackerCapacity&(*trackerCapacity-1) != 0 {
-		log.Fatalf("Invalid tracker capacity: %d, must be a power of two", *trackerCapacity)
+	// The production minimum doesn't apply, so pressure runs can fill the tracker, but the maximum does: the tracker
+	// and the dispatch queue are both allocated at this size.
+	if *trackerCapacity != 0 && (*trackerCapacity&(*trackerCapacity-1) != 0 || *trackerCapacity > dispatchtracker.MaxCapacity) {
+		log.Fatalf("Invalid tracker capacity: %d, must be a power of two no larger than %d", *trackerCapacity, dispatchtracker.MaxCapacity)
 	}
 	if *loadStepAfter < 0 || *loadStepDelay < 0 || *slowRunDelay < 0 {
 		log.Fatalf("Invalid load step or slow run duration: -loadStepAfter=%v -loadStepDelay=%v -slowRunDelay=%v", *loadStepAfter, *loadStepDelay, *slowRunDelay)

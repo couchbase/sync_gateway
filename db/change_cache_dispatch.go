@@ -114,7 +114,8 @@ type dispatchRun struct {
 // lateInFlight holds the late sequences that ordering has released but whose run hasn't yet removed them from
 // skippedSeqs. Ordering adds a sequence under c.lock as it releases it, and the worker removes it after RemoveSkipped,
 // so a late sequence is always in skippedSeqs, in this set, or both, until it has left both. The duplicate check
-// treats a sequence in this set as already released. It has its own mutex, so workers never take c.lock for it.
+// treats a sequence in this set as already released, and reads this set before skippedSeqs, the reverse of the order
+// they are emptied in; see _orderEntry. It has its own mutex, so workers never take c.lock for it.
 type lateInFlight struct {
 	mu   sync.Mutex
 	seqs map[uint64]struct{}
@@ -323,8 +324,8 @@ func (c *changeCache) dispatchWorker(ctx context.Context) {
 // A late sequence, which ordering marks Skipped, leaves skippedSeqs from the run that holds it, after the run's
 // inserts. No other run would do: runs are cached concurrently, so a later run can finish first and remove the
 // sequence before it is cached, and the stable sequence, which the watermark doesn't bound below a late sequence,
-// would pass it. It leaves lateInFlight only after that, so the duplicate check sees it in one or the other
-// throughout.
+// would pass it. It leaves lateInFlight only after that, so the duplicate check, which reads lateInFlight first, sees
+// it in one or the other throughout.
 func (c *changeCache) dispatchRun(ctx context.Context, run dispatchRun, scratch []*[]channels.ID) []*[]channels.ID {
 	busy := c.db.DbStats.Cache().DispatchWorkersBusy
 	busy.Add(1)
@@ -431,12 +432,15 @@ func (c *changeCache) markHead() {
 // Only the first would leave the age counting from the last retire, however long ago: after an hour idle, the next
 // run would report an hour-old head the moment it was cut, and the first run of all would have no time to count
 // from. Zero with nothing in flight.
+//
+// A stored zero is a real mark, not an unset one: a run cut within the clock's first tick after initTime stores 0,
+// which a coarse clock makes likely. It needs no unset check, because a run in flight always has a mark:
+// the cut that issued the first of them marked under c.lock, which stats readers hold too.
 func (c *changeCache) headAge(inFlight uint64) time.Duration {
-	since := c.headSince.Load()
-	if inFlight == 0 || since == 0 {
+	if inFlight == 0 {
 		return 0
 	}
-	return max(time.Since(c.initTime)-time.Duration(since), 0)
+	return max(time.Since(c.initTime)-time.Duration(c.headSince.Load()), 0)
 }
 
 // _updateDispatchStats sets the dispatch gauges. Computed when stats are read, so dispatch pays nothing for them.
