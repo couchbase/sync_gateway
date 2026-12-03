@@ -61,6 +61,13 @@ func main() {
 	starChannel := flag.Bool("starChannel", false, "Activate the \"*\" channel cache, so every change is also inserted into that one cache, as it is in production when any user with \"*\" access has a feed open. Off by default, which leaves the star cache inactive and never inserted into.")
 	starChannelFeeds := flag.Int("starChannelFeeds", 0, "Number of changes feeds watching only the \"*\" channel, reading the star cache on every wake. Implies -starChannel. Used only for DCP mode.")
 	generator := flag.String("generator", generatorTemplate, "How DCP mode builds each document's _sync: \""+generatorTemplate+"\" fills per-write values into pre-marshalled templates, allocating only the value the feed receives; \""+generatorMarshal+"\" marshals every document from scratch. The marshal generator's garbage is collected in the same process as the cache, so it lowers measured throughput; use it to measure what templates save.")
+	dispatchWorkers := flag.Int("dispatchWorkers", 0, "Number of change cache dispatch workers, which add released sequences to the channel caches. 0 (the default) keeps the cache's default.")
+	trackerCapacity := flag.Uint64("trackerCapacity", 0, "Change cache tracker capacity, in runs of sequences in flight between ordering and the channel caches. A power of two; values below the production minimum of 1024 are allowed, so the tracker fills under modest load. 0 (the default) sizes it as production does.")
+	slowRunEvery := flag.Uint64("slowRunEvery", 0, "Make every Nth dispatch run wait -slowRunDelay before it is cached, standing in for a slow channel cache insert. 0 (the default) slows none.")
+	slowRunDelay := flag.Duration("slowRunDelay", 50*time.Millisecond, "How long each run picked by -slowRunEvery waits before it is cached.")
+	loadStepAfter := flag.Duration("loadStepAfter", 0, "Once the writers are running, write flat out for this long, then pause every writer for -loadStepDelay before each write, so the offered write rate drops. 0 (the default) keeps writing flat out. Requires -writeDelay 0. Used only for DCP mode.")
+	loadStepDelay := flag.Duration("loadStepDelay", 10*time.Millisecond, "The pause each writer takes before every write after -loadStepAfter.")
+	dispatchStatsFile := flag.String("dispatchStatsFile", "", "Write a per-second CSV of change cache dispatch, backpressure, skipped-sequence and GC stats to this file. Empty (the default) writes none.")
 	flag.Parse()
 
 	if *nodes < 1 {
@@ -136,6 +143,28 @@ func main() {
 		}
 	}
 
+	if *dispatchWorkers < 0 {
+		log.Fatalf("Invalid number of dispatch workers: %d", *dispatchWorkers)
+	}
+	if *trackerCapacity != 0 && *trackerCapacity&(*trackerCapacity-1) != 0 {
+		log.Fatalf("Invalid tracker capacity: %d, must be a power of two", *trackerCapacity)
+	}
+	if *loadStepAfter < 0 || *loadStepDelay < 0 || *slowRunDelay < 0 {
+		log.Fatalf("Invalid load step or slow run duration: -loadStepAfter=%v -loadStepDelay=%v -slowRunDelay=%v", *loadStepAfter, *loadStepDelay, *slowRunDelay)
+	}
+	if *loadStepAfter > 0 {
+		if *mode != dcp {
+			log.Fatalf("-loadStepAfter is only supported in %s mode", dcp)
+		}
+		// The load step pauses the flat-out writers; a writer with its own delay doesn't take the pause, and would
+		// keep its rate across the step.
+		for _, d := range delayList {
+			if d != 0 {
+				log.Fatalf("-loadStepAfter requires -writeDelay 0 for every vBucket, got %v", delayList)
+			}
+		}
+	}
+
 	parentCtx := context.Background()
 	ctx, cancelFunc := context.WithCancelCause(parentCtx)
 
@@ -197,6 +226,9 @@ func main() {
 
 	var t *testing.T
 	cacheOpts := db.DefaultCacheOptions()
+	if *dispatchWorkers > 0 {
+		cacheOpts.DispatchWorkers = *dispatchWorkers
+	}
 	dbContext, err := db.NewDatabaseContext(ctx, "db", walrusBucket, false, db.DatabaseContextOptions{
 		Scopes: map[string]db.ScopeOptions{
 			base.DefaultScope: {
@@ -216,8 +248,15 @@ func main() {
 	// stats goroutine
 	go csvStats(ctx, dbContext)
 
+	if *dispatchStatsFile != "" {
+		go dispatchStats(ctx, dbContext, *dispatchStatsFile)
+	}
+
 	// init change cache and unlock mutex for the test
-	dbContext.StartChangeCache(t, parentCtx)
+	dbContext.StartChangeCacheWithDispatchOptions(t, parentCtx, db.ChangeCacheDispatchOptions{
+		TrackerCapacity: *trackerCapacity,
+		RunHook:         slowRunHook(*slowRunEvery, *slowRunDelay),
+	})
 
 	// init channels
 	for i := 0; i < *totalNumberOfChans; i++ {
@@ -276,6 +315,12 @@ func main() {
 		// only then does the -duration timer below start.
 		dcpGen.vBucketCreation(ctx)
 		runThroughput.markGeneratorReady()
+		if *loadStepAfter > 0 {
+			time.AfterFunc(*loadStepAfter, func() {
+				log.Printf("Load step: writers now pause %v before each write", *loadStepDelay)
+				dcpGen.throttle.Store(int64(*loadStepDelay))
+			})
+		}
 	} else if *mode == processEntry {
 		p := &processEntryGen{t: t, dbCtx: dbContext, delays: delayList, seqAlloc: seqAllocator, numNodes: *nodes,
 			batchSize: *batchSize, numChansPerDoc: *numChannelsPerDoc, totalChans: *totalNumberOfChans}
@@ -586,6 +631,11 @@ func printEndofTestStatsFile(ctx context.Context, dbContext *db.DatabaseContext)
 	_, _ = fmt.Fprintf(os.Stdout, "avg_time_per_seq_ms_steady,%f\n", runThroughput.steadyAvgCachingTimeMs(steadyWindowSecs))
 
 	printFeedTotals(os.Stdout)
+
+	// How often, and for how long in total, ordering waited for room in the change cache's tracker: the backpressure
+	// a run put on the caching feed.
+	_, _ = fmt.Fprintf(os.Stdout, "dispatch_admission_waits,%d\n", dbStats.Cache().DispatchAdmissionWaits.Value())
+	_, _ = fmt.Fprintf(os.Stdout, "dispatch_admission_wait_time_ms,%d\n", dbStats.Cache().DispatchAdmissionWaitTime.Value()/int64(time.Millisecond))
 }
 
 func csvStats(ctx context.Context, dbContext *db.DatabaseContext) {

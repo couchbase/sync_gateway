@@ -87,6 +87,13 @@ writer started, so it is never contaminated. But that also means a short run lea
 | `-generator` | `template` | dcp | How each document's `_sync` is built. `template` fills per-write values into pre-marshalled templates, allocating only the value the feed receives. `marshal` marshals every document from scratch; its garbage is collected in the same process as the cache, so it lowers measured throughput. |
 | `-starChannel` | `false` | both | Activate the `*` channel cache, so every change is also inserted into it, as in production when any user with `*` access has a feed open. Off by default, which leaves the star cache inactive and never inserted into. |
 | `-starChannelFeeds` | `0` | dcp | Number of simulated changes feeds watching only `*`, reading the star cache on every wake. Implies `-starChannel`. |
+| `-dispatchWorkers` | `0` | both | Number of change cache dispatch workers, which add released sequences to the channel caches. `0` keeps the cache's default (8). |
+| `-trackerCapacity` | `0` | both | Change cache tracker capacity: how many runs of sequences can be in flight between ordering and the channel caches before ordering waits for room. A power of two. Values below the production minimum of 1024 are allowed, so the tracker fills under modest load and backpressure can be studied. `0` sizes it as production does. |
+| `-slowRunEvery` | `0` | both | Make every Nth dispatch run wait `-slowRunDelay` before it is cached, standing in for a slow channel cache insert holding up the runs behind it. `0` slows none. |
+| `-slowRunDelay` | `50ms` | both | How long each run picked by `-slowRunEvery` waits. |
+| `-loadStepAfter` | `0` | dcp | Write flat out for this long once the writers are running, then pause every writer for `-loadStepDelay` before each write, so the offered write rate drops. Use it to see whether caching catches up after a burst. `0` keeps writing flat out. Requires `-writeDelay 0`. |
+| `-loadStepDelay` | `10ms` | dcp | The pause each writer takes before every write after `-loadStepAfter`. |
+| `-dispatchStatsFile` | — | both | Write a per-second CSV of change cache dispatch, backpressure, skipped-sequence and GC stats to this file (see [Output](#output)). |
 | `-profileInterval` | `0` | both | If > 1 s, enable profiling: a whole-run CPU + fgprof profile, plus heap/mutex/block/goroutine profiles written to the working directory at this interval. Must be less than `-duration`. **Profiling perturbs throughput — do not quote numbers from a profiled run.** |
 
 ## Output
@@ -170,6 +177,30 @@ star_feed_newest_entry_age_ms_per_channel_read,0.000000
   These lines are always printed, as `0` when no feeds of that kind ran, so a parser always finds
   them. Each feed merges its counters once on exit, so they are complete only if every feed shut down
   before the summary was printed.
+
+The run ends with two more labelled lines, after the feed lines:
+
+```
+dispatch_admission_waits,1234
+dispatch_admission_wait_time_ms,5678
+```
+
+- `dispatch_admission_waits` is how many times ordering waited for room in the change cache's tracker,
+  and `dispatch_admission_wait_time_ms` the total time it spent waiting: the backpressure the run put
+  on the caching feed. Both are `0` when caching kept up.
+
+### `-dispatchStatsFile`: per-second dispatch CSV
+
+A separate file, so the stderr CSV above is unchanged. One row per second:
+
+```
+timestamp,dcp_received_count,dcp_caching_count,high_seq_feed,high_seq_cached,high_seq_stable,pending_seq_len,current_skipped_seq_count,num_skipped_seqs,num_entries_in_late_feed,dispatch_runs_in_flight,dispatch_queue_depth,dispatch_watermark_lag,dispatch_head_age_ms,dispatch_workers_busy,dispatch_admission_waits,dispatch_admission_wait_time_ms,heap_alloc_mb,num_gc,gc_pause_total_ms
+```
+
+Counters (`dcp_*_count`, `num_skipped_seqs`, `dispatch_admission_*`, `num_gc`, `gc_pause_total_ms`) are
+cumulative; the rest are the value at that second. `dispatch_watermark_lag` is how many sequences the
+highest sequence changes feeds can see trails the highest sequence ordering has released, and
+`dispatch_head_age_ms` how long the oldest run not yet cached has been holding that back.
 
 To grab throughput from a script:
 

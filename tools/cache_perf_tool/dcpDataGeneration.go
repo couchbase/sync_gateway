@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +39,9 @@ type mutationSink interface {
 }
 
 type dcpDataGen struct {
+	// throttle, in nanoseconds, is a pause each flat-out writer takes before every write. Zero until a load step sets
+	// it, so the writers run as fast as they can until then.
+	throttle          atomic.Int64
 	seqAlloc          *sequenceAllocator
 	delays            []time.Duration
 	dbCtx             *db.DatabaseContext
@@ -238,6 +242,9 @@ func (dcp *dcpDataGen) flatOutWriter(ctx context.Context, vbs []uint16) {
 	vbSeqs := make([]uint64, len(vbs))
 	dw := &docWriter{dcp: dcp}
 	for i := 0; ctx.Err() == nil; i = (i + 1) % len(vbs) {
+		if pause := dcp.throttle.Load(); pause > 0 {
+			time.Sleep(time.Duration(pause))
+		}
 		w := dcp.allocateWrite(vbSeqs[i])
 		vbSeqs[i]++
 		if err := dw.send(vbs[i], vbSeqs[i], &w); err != nil {

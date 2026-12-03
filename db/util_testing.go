@@ -65,6 +65,23 @@ func (db *DatabaseContext) NewStatWaiter(stat *base.SgwIntStat, tb testing.TB) *
 // StartChangeCache is called from the cache benchmarking tool to init the change cache, not to be called
 // from outside test code
 func (db *DatabaseContext) StartChangeCache(t *testing.T, ctx context.Context) {
+	db.StartChangeCacheWithDispatchOptions(t, ctx, ChangeCacheDispatchOptions{})
+}
+
+// ChangeCacheDispatchOptions overrides dispatch settings that a database config can't, for the cache benchmarking
+// tool's pressure runs. The zero value changes nothing.
+type ChangeCacheDispatchOptions struct {
+	// TrackerCapacity, if not zero, replaces the completion tracker with one of this capacity, which may be below the
+	// production minimum so the tracker fills under modest load. It must be a power of two.
+	TrackerCapacity uint64
+	// RunHook, if not nil, is called by a dispatch worker with each run's ticket before caching it, so the tool can
+	// slow some runs down.
+	RunHook func(ticket uint64)
+}
+
+// StartChangeCacheWithDispatchOptions is StartChangeCache with dispatch settings overridden by opts. It doesn't use
+// the testing.TB dispatch setters, as the tool has no testing.TB to give them.
+func (db *DatabaseContext) StartChangeCacheWithDispatchOptions(t *testing.T, ctx context.Context, opts ChangeCacheDispatchOptions) {
 	// Initialize the change cache
 	if err := db.changeCache.Init(
 		ctx,
@@ -75,6 +92,15 @@ func (db *DatabaseContext) StartChangeCache(t *testing.T, ctx context.Context) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	if opts.TrackerCapacity != 0 {
+		tracker, err := dispatchtracker.NewForTest(opts.TrackerCapacity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.changeCache.tracker = tracker
+		db.changeCache.dispatchQueue = make(chan dispatchRun, tracker.Capacity())
+	}
+	db.changeCache.dispatchRunHook = opts.RunHook
 	db.mutationListener.OnChangeCallback = db.changeCache.DocChanged
 	db.changeCache.lock.Unlock()
 
