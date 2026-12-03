@@ -1058,10 +1058,9 @@ func isSingleEntry(entry skiplist.SkippedSequenceEntry) bool {
 	return entry.Start == entry.End
 }
 
-// BenchmarkSkippedSequenceContains measures WasSkipped's lookup across skipped list sizes. Ordering calls it under the
-// change cache lock for every sequence below nextSequence, including recent sequences that DocChanged has already
-// looked up and flagged without the lock, so its cost at large list sizes is added to the lock hold. Lookups use
-// scattered keys, as late arrivals do, so successive lookups don't walk the same path.
+// BenchmarkSkippedSequenceContains measures WasSkipped across skipped list sizes. Ordering calls it under the change
+// cache lock for every sequence below nextSequence, so its cost adds to the lock hold. Keys are scattered, as late
+// arrivals are, so lookups don't walk the same path.
 func BenchmarkSkippedSequenceContains(b *testing.B) {
 	const numKeys = 1 << 16 // scattered lookup keys, cycled through
 	sizes := []uint64{1_000, 100_000, 1_000_000, 10_000_000}

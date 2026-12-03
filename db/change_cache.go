@@ -686,9 +686,7 @@ func (c *changeCache) _orderUnusedRange(ctx context.Context, fromSequence, toSeq
 		//
 		// Waking as the range arrives would send the wake with the watermark at 100.
 		//
-		// The entry may sit anywhere in its run, before or after higher sequences, and the run's releasedThrough is
-		// still right: an inner run takes the highest sequence it holds (see _cutRun), and the range's end is below
-		// nextSequence, so it never raises releasedThrough past anything unreleased.
+		// The range may land anywhere in its run, behind higher sequences; _cutRun's releasedThrough allows for that.
 		if removed {
 			c.released = append(c.released, &LogEntry{Sequence: fromSequence, EndSequence: toSequence, UnusedSequence: true})
 		}
@@ -819,11 +817,9 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 	//   - recentSequences for rapidly updated documents
 	//   - principal mutations that don't increment sequence
 	// We can cancel processing early in these scenarios.
-	// Check if this is a duplicate of an already processed sequence. Below nextSequence, only a sequence still in
-	// skippedSeqs may be released, as a late arrival. Membership is checked here even when change is already flagged
-	// Skipped: recent sequence handling sets the flag without the lock, so the sequence may have arrived by another
-	// path and left skippedSeqs since, and releasing the flagged copy would cache it twice. The flag can also be unset
-	// for a sequence pushed to skippedSeqs after that check.
+	// Check if this is a duplicate of an already processed sequence. Below nextSequence, only a late arrival still in
+	// skippedSeqs may be released. DocChanged sets the Skipped flag without the lock, so membership is checked whatever
+	// the flag says: a flagged sequence may have been released by another path since, and an unflagged one skipped.
 	if sequence < c.nextSequence {
 		if !c.WasSkipped(sequence) {
 			base.DebugfCtx(ctx, base.KeyCache, "  Ignoring duplicate of #%d", sequence)

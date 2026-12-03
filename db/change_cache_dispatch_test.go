@@ -179,10 +179,9 @@ func TestDispatchReleasesWholeCascade(t *testing.T) {
 	})
 }
 
-// TestCutRuns covers how released entries are cut into runs: how many runs, which entries each holds, its ticket, and
-// where each lets the watermark move. Every released entry must be in exactly one run, in release order. Rows with
-// appended entries stop cutting part way, as a hold waiting for room in the tracker will, and more entries are
-// released behind the ones left before cutting resumes.
+// TestCutRuns covers cutting released entries into runs: each run's entries, ticket and releasedThrough. Every entry
+// must be in exactly one run, in release order. Rows with appended entries stop part way, as a hold waiting for
+// tracker room does, and release more before cutting resumes.
 func TestCutRuns(t *testing.T) {
 	const firstTicket = 7
 
@@ -289,9 +288,8 @@ func TestCutRuns(t *testing.T) {
 				{seqs: []uint64{21}, releasedThrough: 21},
 			},
 		},
-		// The rows below place late sequences and unused ranges behind higher sequences, as they land once entries
-		// from one lock hold can still be waiting to be cut when the next hold releases more. An inner run's
-		// releasedThrough is the highest sequence it holds, wherever that is in the run.
+		// Late sequences and unused ranges behind higher sequences, as when a hold releases more while an earlier
+		// hold's entries wait to be cut. An inner run's releasedThrough is the highest sequence anywhere in it.
 		{
 			name:     "a late sequence at the front of an inner run",
 			runSize:  2,
@@ -645,12 +643,10 @@ func TestPutNotifyBuffer(t *testing.T) {
 	})
 }
 
-// TestFlaggedSkippedEntryOrdering covers entries that arrive already flagged Skipped. DocChanged flags a recent
-// sequence it finds in skippedSeqs without holding the change cache lock, so by the time the entry is ordered the
-// sequence may have arrived by another path, been released and left skippedSeqs. Ordering must then treat the flagged
-// copy as the duplicate it is: releasing it again would insert it into its channels a second time and append it to
-// their late logs twice, where a feed can read it twice. processEntry is called directly, which reproduces the state
-// DocChanged leaves after losing that race without needing a hook inside DocChanged.
+// TestFlaggedSkippedEntryOrdering covers an entry that arrives flagged Skipped after its sequence was released by
+// another path and left skippedSeqs, as DocChanged can cause by flagging without the lock. Ordering must ignore it as a
+// duplicate, or a feed can read it twice from a late log. Calling processEntry directly reproduces the state
+// DocChanged leaves after losing that race.
 func TestFlaggedSkippedEntryOrdering(t *testing.T) {
 	// Sequence 1 is skipped and 2 released in order before each row runs.
 	const skippedSeq, inOrderSeq = uint64(1), uint64(2)

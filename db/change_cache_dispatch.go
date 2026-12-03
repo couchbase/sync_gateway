@@ -77,18 +77,13 @@ func (c *changeCache) _dispatchReleased(ctx context.Context) {
 // _cutRun cuts the next run, of at most runSize entries, from the front of the released entries not yet cut, and
 // gives it the next ticket.
 //
-// The run that empties the queue gets nextSequence-1 as its releasedThrough, so the watermark also covers ranges
-// skipped after the last release. That is right whichever hold cuts it: at the cut, under the lock, every sequence
-// below nextSequence has been released, and so is in this run or an earlier one, or is in skippedSeqs, which the
-// stable sequence accounts for.
+// Under the lock, every sequence below nextSequence is released or in skippedSeqs, which gives releasedThrough:
+//   - The run that empties the queue gets nextSequence-1, so the watermark also covers ranges skipped after the
+//     last release.
+//   - Any other run gets the highest sequence it holds, counting an unused range's end. Late sequences and unused
+//     ranges can follow higher sequences in the queue, so that may be anywhere in the run, and below an earlier
+//     run's; the tracker keeps the highest among the runs it retires.
 //
-// Any other run's releasedThrough is the highest sequence it holds, counting an unused range's end, wherever that
-// entry is in the run. A late sequence or an unused range released from skippedSeqs is below nextSequence, so it can
-// follow higher sequences in the queue, and a run ending in one still covers the higher sequences before it. The
-// value is never too high, by the same argument: when an entry is released, every sequence below nextSequence has
-// been released before it or is in skippedSeqs. A run holding only lower sequences gets a releasedThrough below an
-// earlier run's, which is harmless, since the tracker moves the watermark to the highest releasedThrough among the
-// runs it retires.
 // Callers must hold c.lock, and there must be entries left to cut.
 func (c *changeCache) _cutRun() dispatchRun {
 	start := c.releasedHead
@@ -111,10 +106,9 @@ func (c *changeCache) _cutRun() dispatchRun {
 
 // dispatchRun caches run's entries, collecting the channels they change in a pooled buffer, then retires the run.
 //
-// It first raises the publish cursor to the run's releasedThrough, which covers every entry in the run, before looking
-// up any channel cache. A channel cache created concurrently then either is found by the lookup or reads a cursor at or
-// above the entry, and starts above it (see addChannelCache), so an entry is never missed by a cache whose validFrom
-// is at or below it. Raising the cursor here rather than in the caller ties the raise to the dispatch it protects.
+// It first raises the publish cursor to the run's releasedThrough, before looking up any channel cache, so a channel
+// cache created concurrently is either found by the lookup or starts above every entry in the run (see
+// addChannelCache).
 //
 // Unused sequences and principals have no channels. A run with an unused entry, including an unused range that left
 // skippedSeqs, adds unusedSeqChannelID once, so request_plus waiters are woken when an unused sequence becomes

@@ -1733,8 +1733,9 @@ func (c *changeCache) ProcessEntryForTest(_ testing.TB, ctx context.Context, cha
 }
 
 // SetDispatchLimitsForTest replaces the run size and completion tracker capacity, so a test can cut a release into
-// many runs and wrap tickets around the tracker with a handful of entries. capacity must be a power of two, and runSize at least 1. Call between
-// Init and Start: Init leaves the cache locked until Start, so nothing can be using the tracker yet.
+// many runs and wrap tickets around the tracker with a handful of entries. capacity must be a power of two, and runSize
+// at least 1. Call between Init and Start: Init leaves the cache locked until Start, so nothing can be using the
+// tracker yet.
 func (c *changeCache) SetDispatchLimitsForTest(tb testing.TB, runSize int, capacity uint64) {
 	tb.Helper()
 	require.GreaterOrEqual(tb, runSize, 1)
