@@ -40,7 +40,7 @@ env:
   ACTIONS_SETUP_UV_VERSION: &actions_setup_uv_version astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
   ACTIONS_GOLANGCI_LINT_VERSION: &actions_golangci_lint_version golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
   # tag for repo at v1 is not updated
-  ACTIONS_GOVULNCHECK_VERSION: &actions_govulncheck_version golang/govulncheck-action@31f7c5463448f83528bd771c2d978d940080c9fd
+  ACTIONS_GOVULNCHECK_VERSION: &actions_govulncheck_version golang/govulncheck-action@d7259e386792f25980258e34450d611b2848c534
   ACTIONS_GO_TEST_ANNOTATIONS_VERSION: &actions_go_test_annotations_version guyarb/golang-test-annotations@96fc379b171c49932041d6c789e73331a7bdeec1 # v0.9.0
   GO_MOD_FILE: &go_mod_file go.mod
 
