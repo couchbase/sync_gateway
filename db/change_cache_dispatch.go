@@ -57,21 +57,19 @@ type dispatchRun struct {
 	entries         []*LogEntry // The released entries, in release order.
 }
 
-// _dispatchReleased cuts the released entries into runs with _cutRun, in release order, and dispatches each before
-// cutting the next, then empties the queue for the next hold. Each run's slots are cleared once it is cached, so the
-// backing array, which is reused, doesn't keep cached entries alive. Callers must hold c.lock.
+// _dispatchReleased caches the released entries run by run, in release order, then empties the queue for the next
+// hold. Each run's slots are cleared once cached, so the reused backing array doesn't keep entries alive.
+// Callers must hold c.lock.
 //
-// TODO: CBG-6120 - hand the runs to consumer goroutines instead of dispatching them here, waiting for room in the
-// tracker before each cut. The runs will then keep sub-slices of c.released past the lock hold, so it must be replaced
-// rather than reused.
+// TODO: CBG-6120 - send the runs to consumer goroutines, waiting for tracker room before each cut.
 func (c *changeCache) _dispatchReleased(ctx context.Context) {
-	for c.releasedHead < len(c.released) {
+	for c._releasedHead < len(c._released) {
 		run := c._cutRun()
 		c.dispatchRun(ctx, run)
 		clear(run.entries)
 	}
-	c.released = c.released[:0]
-	c.releasedHead = 0
+	c._released = c._released[:0]
+	c._releasedHead = 0
 }
 
 // _cutRun cuts the next run, of at most runSize entries, from the front of the released entries not yet cut, and
@@ -86,15 +84,15 @@ func (c *changeCache) _dispatchReleased(ctx context.Context) {
 //
 // Callers must hold c.lock, and there must be entries left to cut.
 func (c *changeCache) _cutRun() dispatchRun {
-	start := c.releasedHead
-	end := min(start+c.runSize, len(c.released))
+	start := c._releasedHead
+	end := min(start+c.runSize, len(c._released))
 	run := dispatchRun{
 		ticket:  c.nextTicket,
-		entries: c.released[start:end],
+		entries: c._released[start:end],
 	}
 	c.nextTicket++
-	c.releasedHead = end
-	if end == len(c.released) {
+	c._releasedHead = end
+	if end == len(c._released) {
 		run.releasedThrough = c.nextSequence - 1
 	} else {
 		for _, entry := range run.entries {
@@ -104,20 +102,11 @@ func (c *changeCache) _cutRun() dispatchRun {
 	return run
 }
 
-// dispatchRun caches run's entries, collecting the channels they change in a pooled buffer, then retires the run.
+// dispatchRun caches run's entries and retires the run. The publish cursor is raised before any channel cache lookup,
+// so a cache created concurrently is either found or starts above the run (see addChannelCache).
 //
-// It first raises the publish cursor to the run's releasedThrough, before looking up any channel cache, so a channel
-// cache created concurrently is either found by the lookup or starts above every entry in the run (see
-// addChannelCache).
-//
-// Unused sequences and principals have no channels. A run with an unused entry, including an unused range that left
-// skippedSeqs, adds unusedSeqChannelID once, so request_plus waiters are woken when an unused sequence becomes
-// readable rather than when it arrives.
-//
-// A late sequence, which ordering marks Skipped, leaves skippedSeqs from the run that holds it, after the run's
-// inserts. No other run would do: once runs are cached concurrently, a later run can finish first and remove the
-// sequence before it is cached, and the stable sequence, which the watermark doesn't bound below a late sequence,
-// would pass it.
+// An unused entry wakes request_plus waiters once, when the run is readable. A late sequence leaves skippedSeqs only
+// after the run's inserts, so the stable sequence cannot pass it before it is cached.
 //
 // TODO: CBG-6120 - this becomes the consumer's body, and runs without c.lock.
 func (c *changeCache) dispatchRun(ctx context.Context, run dispatchRun) {

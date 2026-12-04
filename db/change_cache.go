@@ -78,8 +78,8 @@ type changeCache struct {
 	stopped               base.AtomicBool               // Set by the Stop method
 	skippedSeqs           *SkippedSequenceSkiplist      // Skipped sequences still pending on the DCP caching feed
 	removeSkippedHook     func(seq uint64)              // Called with each sequence that leaves skippedSeqs on arrival, so tests can observe late arrivals. Read and called under the lock.
-	released              []*LogEntry                   // Entries released by ordering, in release order, waiting to be cut into runs by _dispatchReleased. Guarded by the lock; empty between holds.
-	releasedHead          int                           // Index in released of the first entry not yet cut into a run. Guarded by the lock.
+	_released             []*LogEntry                   // Entries released by ordering, in release order, waiting to be cut into runs by _dispatchReleased. Guarded by the lock; empty between holds.
+	_releasedHead         int                           // Index in _released of the first entry not yet cut into a run. Guarded by the lock.
 	tracker               *dispatchtracker.Tracker      // Retires runs in ticket order and gives the watermark. Created by Init.
 	runSize               int                           // Maximum number of entries in one run: dispatchtracker.RunSize, smaller in tests.
 	nextTicket            uint64                        // Ticket for the next run. Guarded by the lock; starts at 1.
@@ -688,7 +688,7 @@ func (c *changeCache) _orderUnusedRange(ctx context.Context, fromSequence, toSeq
 		//
 		// The range may land anywhere in its run, behind higher sequences; _cutRun's releasedThrough allows for that.
 		if removed {
-			c.released = append(c.released, &LogEntry{Sequence: fromSequence, EndSequence: toSequence, UnusedSequence: true})
+			c._released = append(c._released, &LogEntry{Sequence: fromSequence, EndSequence: toSequence, UnusedSequence: true})
 		}
 	} else if fromSequence >= c.nextSequence {
 		// whole range to pending
@@ -817,9 +817,8 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 	//   - recentSequences for rapidly updated documents
 	//   - principal mutations that don't increment sequence
 	// We can cancel processing early in these scenarios.
-	// Check if this is a duplicate of an already processed sequence. Below nextSequence, only a late arrival still in
-	// skippedSeqs may be released. DocChanged sets the Skipped flag without the lock, so membership is checked whatever
-	// the flag says: a flagged sequence may have been released by another path since, and an unflagged one skipped.
+	// Below nextSequence, only a late arrival still in skippedSeqs is released. WasSkipped is checked whatever the
+	// Skipped flag says, because DocChanged sets the flag without the lock.
 	if sequence < c.nextSequence {
 		if !c.WasSkipped(sequence) {
 			base.DebugfCtx(ctx, base.KeyCache, "  Ignoring duplicate of #%d", sequence)
@@ -896,7 +895,7 @@ func (c *changeCache) _releaseEntry(change *LogEntry) {
 		c.nextSequence = change.EndSequence + 1
 	}
 	delete(c.receivedSeqs, change.Sequence)
-	c.released = append(c.released, change)
+	c._released = append(c._released, change)
 }
 
 // _releasePending releases the first change(s) from pendingLogs if they're the next sequence.  If not, and we've been

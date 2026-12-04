@@ -1069,46 +1069,50 @@ func BenchmarkSkippedSequenceContains(b *testing.B) {
 	}
 	for _, size := range sizes {
 		for _, rangeEntries := range []bool{false, true} {
-			// Entry i starts at i*multiplier; a range covers i*multiplier through i*multiplier+2, so +1 is inside an
-			// entry of either kind and +4 is between entries.
-			skippedList := db.NewSkippedSequenceSkiplist()
-			for i := uint64(1); i <= size; i++ {
-				if rangeEntries {
-					_ = skippedList.PushSkippedSequenceEntry(db.NewSkippedSequenceRangeEntry(i*multiplier, i*multiplier+2))
-				} else {
-					_ = skippedList.PushSkippedSequenceEntry(db.NewSingleSkippedSequenceEntry(i * multiplier))
-				}
-			}
-			rng := rand.New(rand.NewPCG(1, 2))
-			entries := make([]uint64, numKeys)
-			for k := range entries {
-				entries[k] = (rng.Uint64N(size) + 1) * multiplier
-			}
 			kind := "single"
 			if rangeEntries {
 				kind = "range"
 			}
-			for _, lookup := range []struct {
-				name   string
-				offset uint64
-				want   bool
-			}{
-				{name: "hit", offset: 0, want: true},
-				{name: "miss", offset: 4, want: false},
-			} {
-				if rangeEntries && lookup.want {
-					lookup.offset = 1
-				}
-				b.Run(fmt.Sprintf("%s_%d_%s", kind, size, lookup.name), func(b *testing.B) {
-					i := 0
-					for b.Loop() {
-						if skippedList.Contains(entries[i%numKeys]+lookup.offset) != lookup.want {
-							b.Fatal("unexpected lookup result")
-						}
-						i++
+			// Each list is built inside its own sub-benchmark, so selecting one doesn't build the others.
+			b.Run(fmt.Sprintf("%s_%d", kind, size), func(b *testing.B) {
+				// Entry i starts at i*multiplier; a range covers i*multiplier through i*multiplier+2, so +1 is inside
+				// an entry of either kind and +4 is between entries.
+				skippedList := db.NewSkippedSequenceSkiplist()
+				for i := uint64(1); i <= size; i++ {
+					start := i * multiplier
+					if rangeEntries {
+						_ = skippedList.PushSkippedSequenceEntry(db.NewSkippedSequenceRangeEntry(start, start+2))
+					} else {
+						_ = skippedList.PushSkippedSequenceEntry(db.NewSingleSkippedSequenceEntry(start))
 					}
-				})
-			}
+				}
+				rng := rand.New(rand.NewPCG(1, 2))
+				entries := make([]uint64, numKeys)
+				for k := range entries {
+					entries[k] = (rng.Uint64N(size) + 1) * multiplier
+				}
+				for _, lookup := range []struct {
+					name   string
+					offset uint64
+					want   bool
+				}{
+					{name: "hit", offset: 0, want: true},
+					{name: "miss", offset: 4, want: false},
+				} {
+					if rangeEntries && lookup.want {
+						lookup.offset = 1
+					}
+					b.Run(lookup.name, func(b *testing.B) {
+						i := 0
+						for b.Loop() {
+							if skippedList.Contains(entries[i%numKeys]+lookup.offset) != lookup.want {
+								b.Fatal("unexpected lookup result")
+							}
+							i++
+						}
+					})
+				}
+			})
 		}
 	}
 }

@@ -113,9 +113,50 @@ func TestDispatchReleasedAdvancesSequences(t *testing.T) {
 	})
 }
 
-// TestDispatchReleasesWholeCascade covers how a lock hold's release is cut into runs. Ordering releases everything
-// it can, however many runs that takes: the tracker's capacity bounds the runs in flight, not what a hold releases,
-// so a cascade never waits in pending for the time-out once every sequence in it has arrived.
+// recordingChannelCache records the dispatch calls the change cache makes, in order, and passes each to the real cache.
+type recordingChannelCache struct {
+	ChannelCache
+	calls []string
+}
+
+func (r *recordingChannelCache) advancePublishCursor(seq uint64) {
+	r.calls = append(r.calls, fmt.Sprintf("cursor %d", seq))
+	r.ChannelCache.advancePublishCursor(seq)
+}
+
+func (r *recordingChannelCache) dispatchEntry(ctx context.Context, change *LogEntry, changed []channels.ID) []channels.ID {
+	r.calls = append(r.calls, fmt.Sprintf("dispatch %d", change.Sequence))
+	return r.ChannelCache.dispatchEntry(ctx, change, changed)
+}
+
+func (r *recordingChannelCache) updateHighCacheSequence(seq uint64) {
+	r.calls = append(r.calls, fmt.Sprintf("watermark %d", seq))
+	r.ChannelCache.updateHighCacheSequence(seq)
+}
+
+// TestDispatchRaisesPublishCursorPerRun covers the order of the dispatch calls in a hold that releases several runs:
+// each run raises the cursor to its own releasedThrough before its entries are looked up, and the watermark after.
+func TestDispatchRaisesPublishCursorPerRun(t *testing.T) {
+	recorder := &recordingChannelCache{}
+	tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+		c.SetDispatchLimitsForTest(t, 1, 16)
+		recorder.ChannelCache = c.channelCache
+		c.channelCache = recorder
+	})
+	tc.cache.processEntry(tc.ctx, tc.docEntry(2))
+	tc.cache.processEntry(tc.ctx, tc.docEntry(3))
+	require.Empty(t, recorder.calls, "2 and 3 must wait in pending for 1")
+
+	tc.cache.processEntry(tc.ctx, tc.docEntry(1))
+	assert.Equal(t, []string{
+		"cursor 1", "dispatch 1", "watermark 1",
+		"cursor 2", "dispatch 2", "watermark 2",
+		"cursor 3", "dispatch 3", "watermark 3",
+	}, recorder.calls)
+}
+
+// TestDispatchReleasesWholeCascade covers cutting a hold's release into runs. A hold releases everything it can, even
+// a cascade larger than the tracker, so nothing that has arrived waits in pending for the time-out.
 func TestDispatchReleasesWholeCascade(t *testing.T) {
 	// requireState checks, after a hold, the next expected sequence, the number of entries left in pending, and the
 	// number of runs dispatched so far. Every run retires within its hold, so the watermark has to have reached
@@ -130,8 +171,8 @@ func TestDispatchReleasesWholeCascade(t *testing.T) {
 		assert.Equal(t, wantRuns+1, c.nextTicket, "next ticket: %s", msg)
 		assert.Equal(t, c.nextTicket, c.tracker.Head(), "every run must have retired: %s", msg)
 		assert.Equal(t, wantNext-1, c.channelCache.GetHighCacheSequence(), "watermark: %s", msg)
-		assert.Empty(t, c.released, "released entries left uncut: %s", msg)
-		assert.Zero(t, c.releasedHead, "released head: %s", msg)
+		assert.Empty(t, c._released, "released entries left uncut: %s", msg)
+		assert.Zero(t, c._releasedHead, "released head: %s", msg)
 	}
 	limits := func(runSize int, capacity uint64) func(*changeCache) {
 		return func(c *changeCache) {
@@ -445,18 +486,18 @@ func TestCutRuns(t *testing.T) {
 				runSize:      test.runSize,
 				nextTicket:   firstTicket,
 				nextSequence: nextSequence,
-				released:     test.released,
+				_released:    test.released,
 			}
 			var runs []dispatchRun
 			for len(runs) < test.cutsBeforeAppend {
 				runs = append(runs, c._cutRun())
 			}
 			if test.appended != nil {
-				c.released = append(c.released, test.appended...)
+				c._released = append(c._released, test.appended...)
 				c.nextSequence = test.nextSequenceAfter
 				nextSequence = test.nextSequenceAfter
 			}
-			for c.releasedHead < len(c.released) {
+			for c._releasedHead < len(c._released) {
 				runs = append(runs, c._cutRun())
 			}
 
@@ -482,10 +523,8 @@ func TestCutRuns(t *testing.T) {
 	}
 }
 
-// TestLateSequenceRemovedByItsRun covers late sequences through ordering, cutting and dispatch: a late arrival must
-// leave skippedSeqs from the run that holds it. Removing it from any later run would, once runs finish out of order,
-// let the stable sequence pass it before it is cached. While dispatch is synchronous a late arrival's hold releases
-// only that sequence, so its run is the hold's only run, whatever the dispatch limits.
+// TestLateSequenceRemovedByItsRun covers a late arrival leaving skippedSeqs from the run that holds it. A later run
+// could finish first, once runs are cached concurrently, and let the stable sequence pass it before it is cached.
 func TestLateSequenceRemovedByItsRun(t *testing.T) {
 	// 1 and 2 are skipped, then a cascade larger than the tracker is released, then 1 and 2 arrive late, each in its
 	// own hold.
@@ -643,10 +682,8 @@ func TestPutNotifyBuffer(t *testing.T) {
 	})
 }
 
-// TestFlaggedSkippedEntryOrdering covers an entry that arrives flagged Skipped after its sequence was released by
-// another path and left skippedSeqs, as DocChanged can cause by flagging without the lock. Ordering must ignore it as a
-// duplicate, or a feed can read it twice from a late log. Calling processEntry directly reproduces the state
-// DocChanged leaves after losing that race.
+// TestFlaggedSkippedEntryOrdering covers a copy flagged Skipped after its sequence was released, which DocChanged can
+// cause by flagging without the lock. Ordering must drop it, or a feed reads it twice from a late log.
 func TestFlaggedSkippedEntryOrdering(t *testing.T) {
 	// Sequence 1 is skipped and 2 released in order before each row runs.
 	const skippedSeq, inOrderSeq = uint64(1), uint64(2)
