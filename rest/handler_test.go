@@ -93,6 +93,7 @@ func Test_parseKeyspace(t *testing.T) {
 		wantScope      *string
 		wantCollection *string
 		wantErr        assert.ErrorAssertionFunc
+		wantStatus     int
 	}{
 		{
 			ks:             "db",
@@ -116,24 +117,49 @@ func Test_parseKeyspace(t *testing.T) {
 			wantErr:        assert.NoError,
 		},
 		{
-			ks:      "",
-			wantErr: assert.Error,
+			ks:         "",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			ks:      "d.s.c.z",
-			wantErr: assert.Error,
+			ks:         "d.s.c.z",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			ks:      ".s.",
-			wantErr: assert.Error,
+			ks:         ".s.",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			ks:      "d..c",
-			wantErr: assert.Error,
+			ks:         "d..c",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			ks:      "d.",
-			wantErr: assert.Error,
+			ks:         "d.",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			ks:         "d...",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			ks:         "...",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			ks:         ".",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			ks:         "d.s.c.z.zz",
+			wantErr:    assert.Error,
+			wantStatus: http.StatusBadRequest,
 		},
 	}
 	for _, tt := range tests {
@@ -141,6 +167,10 @@ func Test_parseKeyspace(t *testing.T) {
 			gotDb, gotScope, gotCollection, err := ParseKeyspace(tt.ks)
 			if !tt.wantErr(t, err, fmt.Sprintf("ParseKeyspace(%v)", tt.ks)) {
 				return
+			}
+			if tt.wantStatus != 0 {
+				status, _ := base.ErrorAsHTTPStatus(err)
+				assert.Equalf(t, tt.wantStatus, status, "ParseKeyspace(%v) status", tt.ks)
 			}
 			assert.Equalf(t, tt.wantDb, gotDb, "ParseKeyspace(%v)", tt.ks)
 			assert.Equalf(t, tt.wantScope, gotScope, "ParseKeyspace(%v)", tt.ks)
