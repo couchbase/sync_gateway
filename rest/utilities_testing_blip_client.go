@@ -12,8 +12,10 @@ package rest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -562,30 +564,21 @@ func (btr *BlipTesterReplicator) handleChanges(ctx context.Context, btc *BlipTes
 		knownRevs := []any{}
 
 		if string(body) != "null" {
-			var changesReqs [][]any
-			err = base.JSONUnmarshal(body, &changesReqs)
-			require.NoError(btr.TB(), err)
+			var changes []blipChangesRow
+			require.NoError(btr.TB(), base.JSONUnmarshal(body, &changes), "invalid changes body: %s", body)
 
-			knownRevs = make([]any, len(changesReqs))
-			// changesReqs == [[sequence, docID, revID, {deleted}, {size (bytes)}], ...]
+			knownRevs = make([]any, len(changes))
 		outer:
-			for i, changesReq := range changesReqs {
-				docID := changesReq[1].(string)
-				revID := changesReq[2].(string)
+			for i, change := range changes {
+				docID := change.DocID
+				revID := change.Version
 
 				if btc.changesEntryCallback != nil {
 					btc.changesEntryCallback(docID, revID)
 				}
 
-				deletedInt := 0
-				if len(changesReq) > 3 {
-					castedDeleted, ok := changesReq[3].(float64)
-					if ok {
-						deletedInt = int(castedDeleted)
-						if deletedInt&2 == 2 {
-							continue
-						}
-					}
+				if change.isRevoked() {
+					continue
 				}
 
 				// Build up a list of revisions known to the client for each change
@@ -619,13 +612,12 @@ func (btr *BlipTesterReplicator) handleChanges(ctx context.Context, btc *BlipTes
 						knownRevs[i] = nil // Send back null to signal we don't need this change
 						continue outer
 					}
-					if len(revList) < revsLimit {
-						revList = append(revList, version.RevTreeID)
-					} else {
+					if len(revList) == revsLimit {
 						break
 					}
-					knownRevs[i] = revList
+					revList = append(revList, version.RevTreeID)
 				}
+				knownRevs[i] = revList
 			}
 		}
 
@@ -1176,29 +1168,6 @@ func (btc *BlipTesterClient) initCollectionReplication(ctx context.Context, coll
 	btc.collectionClients[collectionIdx] = btcReplicator
 }
 
-// getMostRecentChangesMessage returns the most recent non nil changes message received from the pull replication. This represents the latest set of changes.
-func (btc *BlipTesterClient) getMostRecentChangesMessage() *blip.Message {
-	var highestMsgSeq uint32
-	var highestSeqMsg *blip.Message
-	// Grab most recent changes message
-	for _, message := range btc.pullReplication.GetMessages() {
-		if message.Properties["Profile"] != db.MessageChanges {
-			continue
-		}
-		messageBody, err := message.Body()
-		require.NoError(btc.TB(), err)
-		if string(messageBody) == "null" {
-			continue
-		}
-		if highestMsgSeq >= uint32(message.SerialNumber()) {
-			continue
-		}
-		highestMsgSeq = uint32(message.SerialNumber())
-		highestSeqMsg = message
-	}
-	return highestSeqMsg
-}
-
 // SingleCollection returns a single collection blip tester if the RestTester database is configured with only one collection. Otherwise, throw a fatal test error.
 func (btcRunner *BlipTestClientRunner) SingleCollection(clientID uint32) *BlipTesterCollectionClient {
 	if btcRunner.clients[clientID].nonCollectionAwareClient != nil {
@@ -1504,6 +1473,7 @@ func (btcc *BlipTesterCollectionClient) StartOneshotPull() {
 // BlipTesterPullOptions represents options passed to StartPull (SubChanges) functions
 type BlipTesterPullOptions struct {
 	ActiveOnly  bool
+	BatchSize   *int // number of changes per changes message, uses the server default when nil
 	Channels    string
 	Continuous  bool
 	DocIDs      []string
@@ -1520,6 +1490,9 @@ func (btcc *BlipTesterCollectionClient) StartPullSince(options BlipTesterPullOpt
 	subChangesRequest.Properties[db.SubChangesContinuous] = fmt.Sprintf("%t", options.Continuous)
 	subChangesRequest.Properties[db.SubChangesSince] = options.Since
 	subChangesRequest.Properties[db.SubChangesActiveOnly] = fmt.Sprintf("%t", options.ActiveOnly)
+	if options.BatchSize != nil {
+		subChangesRequest.Properties[db.SubChangesBatch] = strconv.Itoa(*options.BatchSize)
+	}
 	if options.Channels != "" {
 		subChangesRequest.Properties[db.SubChangesFilter] = base.ByChannelFilter
 		subChangesRequest.Properties[db.SubChangesChannels] = options.Channels
@@ -1556,6 +1529,214 @@ func (btcc *BlipTesterCollectionClient) StartPullSince(options BlipTesterPullOpt
 	}
 }
 
+// blipChangesRow is a single entry of a changes message, sent as [seq, docID, version, deletedFlags]. deletedFlags is
+// only sent when non-zero.
+type blipChangesRow struct {
+	Seq          db.SequenceID
+	DocID        string
+	Version      string
+	DeletedFlags uint // bitmask of 1 deleted, 2 revoked and 4 removed, matching db.changesDeletedFlag
+	CaughtUp     bool // set for the empty changes message, which has a null body
+}
+
+// isRevoked returns true if the user lost access to the document.
+func (r blipChangesRow) isRevoked() bool {
+	return r.DeletedFlags&2 != 0
+}
+
+// docVersion returns the version of the row, which is a rev tree ID for a doc written before HLVs.
+func (r blipChangesRow) docVersion() (DocVersion, error) {
+	if base.IsRevTreeID(r.Version) {
+		return DocVersion{RevTreeID: r.Version}, nil
+	}
+	cv, err := db.ParseVersion(r.Version)
+	if err != nil {
+		return DocVersion{}, err
+	}
+	return DocVersion{CV: cv}, nil
+}
+
+func (r *blipChangesRow) UnmarshalJSON(data []byte) error {
+	var row []json.RawMessage
+	if err := base.JSONUnmarshal(data, &row); err != nil {
+		return err
+	}
+	if len(row) != 3 && len(row) != 4 {
+		return fmt.Errorf("expected changes row [seq, docID, version, deletedFlags], got %s", data)
+	}
+	for i, field := range []any{&r.Seq, &r.DocID, &r.Version} {
+		if err := base.JSONUnmarshal(row[i], field); err != nil {
+			return err
+		}
+	}
+	if len(row) == 3 {
+		return nil
+	}
+	// subprotocol 2 sends true for a deleted doc
+	if string(row[3]) == "true" {
+		r.DeletedFlags = 1
+		return nil
+	}
+	return base.JSONUnmarshal(row[3], &r.DeletedFlags)
+}
+
+// GetChangesBatches returns the changes messages received for this collection, in the order Sync Gateway sent them.
+// An empty changes message (null or []) is returned as a batch with a single CaughtUp row.
+func (btcc *BlipTesterCollectionClient) GetChangesBatches() [][]blipChangesRow {
+	collectionIdx := btcc.blipCollectionProperty()
+	msgs := slices.DeleteFunc(btcc.parent.pullReplication.GetMessages(), func(msg *blip.Message) bool {
+		return msg.Outgoing || msg.Profile() != db.MessageChanges || msg.Properties[db.BlipCollection] != collectionIdx
+	})
+	// handlers run concurrently, so messages are not stored in the order they were sent
+	slices.SortFunc(msgs, func(a, b *blip.Message) int {
+		return cmp.Compare(a.SerialNumber(), b.SerialNumber())
+	})
+	batches := make([][]blipChangesRow, 0, len(msgs))
+	for _, msg := range msgs {
+		body, err := msg.Body()
+		require.NoError(btcc.TB(), err)
+		var batch []blipChangesRow
+		require.NoError(btcc.TB(), base.JSONUnmarshal(body, &batch), "invalid changes body: %s", body)
+		// a null or empty body is the caught-up message
+		if len(batch) == 0 {
+			batch = []blipChangesRow{{CaughtUp: true}}
+		}
+		batches = append(batches, batch)
+	}
+	return batches
+}
+
+// blipCollectionProperty returns the value of the BlipCollection property on messages for this collection, or an empty
+// string for a client that is not collection aware.
+func (btcc *BlipTesterCollectionClient) blipCollectionProperty() string {
+	if btcc == btcc.parent.nonCollectionAwareClient {
+		return ""
+	}
+	return strconv.Itoa(btcc.collectionIdx)
+}
+
+// changesDeletedFlags returns the deleted flags of each changes row by doc ID.
+func changesDeletedFlags(batches [][]blipChangesRow) map[string]uint {
+	flags := make(map[string]uint)
+	for _, batch := range batches {
+		for _, row := range batch {
+			if !row.CaughtUp {
+				flags[row.DocID] = row.DeletedFlags
+			}
+		}
+	}
+	return flags
+}
+
+// countChangesBatches returns the number of changes messages that contain changes rows.
+func countChangesBatches(batches [][]blipChangesRow) int {
+	count := 0
+	for _, batch := range batches {
+		if !batch[0].CaughtUp {
+			count++
+		}
+	}
+	return count
+}
+
+// changesDocIDs returns the doc IDs of all changes rows, in the order they were received.
+func changesDocIDs(batches [][]blipChangesRow) []string {
+	var docIDs []string
+	for _, batch := range batches {
+		for _, row := range batch {
+			if !row.CaughtUp {
+				docIDs = append(docIDs, row.DocID)
+			}
+		}
+	}
+	return docIDs
+}
+
+// OneshotPull starts a one-shot pull and blocks until the pull ends, then returns the changes batches of the pull
+// without its caught-up message. The pull ends when Sync Gateway sends the caught-up message (an empty changes message)
+// and the client has every non-revoked doc of the pull at the version in its changes row, or at a version that dominates
+// it. Any earlier pull on this
+// client must have ended, because the caught-up messages are counted to tell the pulls apart.
+func (btcc *BlipTesterCollectionClient) OneshotPull(options BlipTesterPullOptions) [][]blipChangesRow {
+	btcc.TB().Helper()
+	require.False(btcc.TB(), options.Continuous, "OneshotPull does not support continuous pulls")
+	pullCount := 1
+	for _, batch := range btcc.GetChangesBatches() {
+		if batch[0].CaughtUp {
+			pullCount++
+		}
+	}
+	btcc.StartPullSince(options)
+	batches := btcc.waitForCaughtUp(pullCount)
+
+	versions := make(map[string]DocVersion)
+	for _, batch := range batches {
+		for _, row := range batch {
+			if row.isRevoked() {
+				continue // no rev is sent for a revocation
+			}
+			version, err := row.docVersion()
+			require.NoError(btcc.TB(), err)
+			// handleChanges does not request a version that the client HLV already dominates
+			if !version.CV.IsEmpty() {
+				if hlv := btcc.getHLV(row.DocID); hlv != nil && hlv.DominatesSource(version.CV) {
+					continue
+				}
+			}
+			versions[row.DocID] = version
+		}
+	}
+	btcc.WaitForVersions(versions)
+	return batches
+}
+
+// waitForCaughtUp waits for the pullCount-th caught-up changes message for this collection, and returns the changes
+// batches received between it and the previous caught-up message, without the caught-up message.
+//
+// Each incoming message is handled on its own goroutine and stored when its handler returns, so the caught-up message
+// can be stored before an earlier changes batch. Sync Gateway numbers its requests on a connection without gaps, so
+// this also waits until every request numbered before the caught-up message is stored.
+func (btcc *BlipTesterCollectionClient) waitForCaughtUp(pullCount int) [][]blipChangesRow {
+	btcc.TB().Helper()
+	collectionIdx := btcc.blipCollectionProperty()
+	require.EventuallyWithT(btcc.TB(), func(c *assert.CollectT) {
+		var caughtUpSerials []blip.MessageNumber
+		received := make(map[blip.MessageNumber]struct{})
+		for _, msg := range btcc.parent.pullReplication.GetMessages() {
+			if msg.Outgoing || msg.Type() != blip.RequestType {
+				continue
+			}
+			received[msg.SerialNumber()] = struct{}{}
+			if msg.Profile() != db.MessageChanges || msg.Properties[db.BlipCollection] != collectionIdx {
+				continue
+			}
+			if body, err := msg.Body(); err == nil && (string(body) == "null" || string(body) == "[]") {
+				caughtUpSerials = append(caughtUpSerials, msg.SerialNumber())
+			}
+		}
+		if !assert.GreaterOrEqual(c, len(caughtUpSerials), pullCount, "caught up changes message not received") {
+			return
+		}
+		slices.Sort(caughtUpSerials)
+		caughtUpSerial := caughtUpSerials[pullCount-1]
+		for serial := blip.MessageNumber(1); serial < caughtUpSerial; serial++ {
+			_, ok := received[serial]
+			assert.True(c, ok, "request #%d before caught up message #%d not stored yet", serial, caughtUpSerial)
+		}
+	}, 10*time.Second, 10*time.Millisecond)
+
+	var pullBatches [][]blipChangesRow
+	caughtUpCount := 0
+	for _, batch := range btcc.GetChangesBatches() {
+		if batch[0].CaughtUp {
+			caughtUpCount++
+		} else if caughtUpCount == pullCount-1 {
+			pullBatches = append(pullBatches, batch)
+		}
+	}
+	return pullBatches
+}
+
 func (btcc *BlipTesterCollectionClient) StopPush() {
 	require.True(btcc.TB(), btcc.pushRunning.IsTrue(), "can't stop push replication - not running")
 	btcc.pushCtxCancel(errors.New("StopPush called"))
@@ -1579,7 +1760,9 @@ func (btcc *BlipTesterCollectionClient) UnsubPullChanges() {
 	unsubChangesRequest.SetProfile(db.MessageUnsubChanges)
 
 	btcc.sendPullMsg(unsubChangesRequest)
-	body, err := unsubChangesRequest.Response().Body()
+	resp := unsubChangesRequest.Response()
+	require.Empty(btcc.TB(), resp.Properties[db.BlipErrorCode], "unsubChanges failed: %v", resp.Properties)
+	body, err := resp.Body()
 	require.NoError(btcc.TB(), err)
 	require.Empty(btcc.TB(), body)
 }
@@ -1902,6 +2085,20 @@ func (btcc *BlipTesterCollectionClient) WaitForVersion(docID string, docVersion 
 	return data
 }
 
+// WaitForVersions blocks until every document in versions has been stored by the client at the given version. The test
+// will fail after 10 seconds if any are missing.
+func (btcc *BlipTesterCollectionClient) WaitForVersions(versions map[string]DocVersion) {
+	btcc.TB().Helper()
+	pending := maps.Clone(versions)
+	require.EventuallyWithT(btcc.TB(), func(c *assert.CollectT) {
+		maps.DeleteFunc(pending, func(docID string, version DocVersion) bool {
+			_, _, found := btcc.GetVersion(docID, version)
+			return found
+		})
+		assert.Empty(c, pending, "documents not received at expected versions")
+	}, 10*time.Second, 5*time.Millisecond)
+}
+
 // getBody returns the body for a specific revision. This will fail the test harness if not present.
 func (btcc *BlipTesterCollectionClient) getBody(docID string, version DocVersion) db.Body {
 	rawDoc := btcc.getBodyBytes(docID, version)
@@ -2164,6 +2361,13 @@ func (btcRunner *BlipTestClientRunner) WaitForVersion(clientID uint32, docID str
 	return btcc.WaitForVersion(docID, docVersion)
 }
 
+// WaitForVersions calls BlipTesterCollectionClient.WaitForVersions for the single collection of the client.
+func (btcRunner *BlipTestClientRunner) WaitForVersions(clientID uint32, versions map[string]DocVersion) {
+	btcc := btcRunner.SingleCollection(clientID)
+	btcc.TB().Helper()
+	btcc.WaitForVersions(versions)
+}
+
 // WaitForDoc until any blip message with a given docID has been stored by the client, and returns the message when found. If document is not not found after 10 seconds, test will fail.
 func (btcRunner *BlipTestClientRunner) WaitForDoc(clientID uint32, docID string) []byte {
 	btcc := btcRunner.SingleCollection(clientID)
@@ -2241,6 +2445,18 @@ func (btcRunner *BlipTestClientRunner) saveAttachment(clientID uint32, attachmen
 // UnsubPullChanges will send an UnsubChanges message to the server to stop the pull replication. Fails test harness if Sync Gateway responds with an error.
 func (btcRunner *BlipTestClientRunner) UnsubPullChanges(clientID uint32) {
 	btcRunner.SingleCollection(clientID).UnsubPullChanges()
+}
+
+// GetChangesBatches returns the changes messages received by the client, in the order Sync Gateway sent them.
+func (btcRunner *BlipTestClientRunner) GetChangesBatches(clientID uint32) [][]blipChangesRow {
+	return btcRunner.SingleCollection(clientID).GetChangesBatches()
+}
+
+// OneshotPull calls BlipTesterCollectionClient.OneshotPull for the single collection of the client.
+func (btcRunner *BlipTestClientRunner) OneshotPull(clientID uint32, options BlipTesterPullOptions) [][]blipChangesRow {
+	btcc := btcRunner.SingleCollection(clientID)
+	btcc.TB().Helper()
+	return btcc.OneshotPull(options)
 }
 
 func (btcRunner *BlipTestClientRunner) StopPush(clientID uint32) {
