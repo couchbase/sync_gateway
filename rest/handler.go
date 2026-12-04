@@ -276,7 +276,7 @@ func ParseKeyspace(ks string) (db string, scope, collection *string, err error) 
 	if db == "" ||
 		collection != nil && *collection == "" ||
 		scope != nil && *scope == "" {
-		return "", nil, nil, fmt.Errorf("keyspace fields cannot be empty: %q", ks)
+		return "", nil, nil, base.HTTPErrorf(http.StatusBadRequest, "keyspace fields cannot be empty: %q", ks)
 	}
 
 	return db, scope, collection, nil
