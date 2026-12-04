@@ -269,7 +269,7 @@ func ParseKeyspace(ks string) (db string, scope, collection *string, err error) 
 		scope = &parts[1]
 		collection = &parts[2]
 	default:
-		return "", nil, nil, fmt.Errorf("unknown keyspace format: %q - expected 1-3 fields", ks)
+		return "", nil, nil, base.HTTPErrorf(http.StatusBadRequest, "unknown keyspace format: %q - expected 1-3 fields", ks)
 	}
 
 	// make sure all declared fields have stuff in them
