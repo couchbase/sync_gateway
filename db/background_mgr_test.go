@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -325,14 +326,7 @@ func TestBackgroundManagerStartTimePreservedOnJoin(t *testing.T) {
 	err = mgr1.UpdateStatusClusterAware(ctx)
 	require.NoError(t, err)
 
-	err = mgr1.Stop(ctx)
-	require.NoError(t, err)
-
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Contains(c, []BackgroundProcessState{BackgroundProcessStateStopped, BackgroundProcessStateCompleted}, mgr1.GetRunState())
-	}, 5*time.Second, 100*time.Millisecond)
-
-	WaitForBackgroundManagerHeartbeatDocRemoval(t, mgr1)
+	synchronousStop(t, mgr1)
 
 	process2 := &MockProcess{}
 	mgr2 := &BackgroundManager[MockProcessOptions]{
@@ -1845,6 +1839,97 @@ func TestUpdateHeartbeatDocClusterAwareTransientError(t *testing.T) {
 			// Once the injected error clears, the next heartbeat should succeed for real and record a new success time.
 			injectError.Store(false)
 			require.NoError(t, mgr.UpdateHeartbeatDocClusterAware(ctx))
+		})
+	}
+}
+
+// blockingProcess runs until it is terminated, or returns at once when completeImmediately is set.
+type blockingProcess[O any] struct {
+	completeImmediately bool
+}
+
+func (p *blockingProcess[O]) Init(context.Context, O, []byte) (backgroundManagerInitMode, error) {
+	return backgroundManagerInitReset, nil
+}
+
+func (p *blockingProcess[O]) Run(_ context.Context, _ O, _ updateStatusCallbackFunc, terminator base.ReadOnlyTerminator) error {
+	if !p.completeImmediately {
+		<-terminator.Done()
+	}
+	return nil
+}
+
+func (p *blockingProcess[O]) GetProcessStatus(status BackgroundManagerStatus, _ []byte) ([]byte, []byte, error) {
+	statusOut, err := base.JSONMarshal(status)
+	return statusOut, nil, err
+}
+
+func (p *blockingProcess[O]) SetProcessStatus(context.Context, []byte, []byte) {}
+
+func (p *blockingProcess[O]) ResetStatus() {}
+
+// TestDatabaseCloseReleasesBackgroundManagerHeartbeat checks that a background manager can start on a new
+// DatabaseContext right after the previous one closed, even when the old run's heartbeat delete is slow.
+func TestDatabaseCloseReleasesBackgroundManagerHeartbeat(t *testing.T) {
+	testCases := []struct {
+		name                string
+		completeImmediately bool
+	}{
+		{name: "stopped by close", completeImmediately: false},
+		{name: "completed before close", completeImmediately: true},
+	}
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			var delayHeartbeatDelete atomic.Bool
+			testBucket := base.GetTestBucket(t)
+			leakyBucket := testBucket.LeakyBucketClone(base.LeakyBucketConfig{
+				IgnoreClose: true,
+				DeleteCallback: func(key string) error {
+					if delayHeartbeatDelete.Load() && strings.HasSuffix(key, "attachment_migration") {
+						time.Sleep(time.Second)
+					}
+					return nil
+				},
+			})
+			database, ctx := SetupTestDBForBucketWithOptions(t, leakyBucket.Bucket, DatabaseContextOptions{})
+			dbCtx := database.DatabaseContext
+			defer testBucket.Close(ctx)
+
+			// Let any automatic attachment migration finish so that the test owns the heartbeat doc.
+			RequireBackgroundManagerState(t, dbCtx.AttachmentMigrationManager, BackgroundProcessStateCompleted)
+
+			newManager := func(process *blockingProcess[AttachmentMigrationOptions]) *BackgroundManager[AttachmentMigrationOptions] {
+				return &BackgroundManager[AttachmentMigrationOptions]{
+					name:    "attachment_migration",
+					Process: process,
+					clusterAwareOptions: &ClusterAwareBackgroundManagerOptions{
+						metadataStore: dbCtx.MetadataStore,
+						metaKeys:      dbCtx.MetadataKeys,
+						processSuffix: "attachment_migration",
+					},
+					terminator: base.NewSafeTerminator(),
+				}
+			}
+
+			delayHeartbeatDelete.Store(true)
+			oldMgr := newManager(&blockingProcess[AttachmentMigrationOptions]{completeImmediately: test.completeImmediately})
+			require.NoError(t, oldMgr.Start(ctx, AttachmentMigrationOptions{}))
+			if test.completeImmediately {
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					assert.Equal(c, BackgroundProcessStateCompleted, oldMgr.GetRunState())
+				}, 10*time.Second, time.Millisecond)
+			}
+			dbCtx.AttachmentMigrationManager = oldMgr
+			dbCtx.Close(ctx)
+			delayHeartbeatDelete.Store(false)
+
+			newMgr := newManager(&blockingProcess[AttachmentMigrationOptions]{})
+			err := newMgr.Start(ctx, AttachmentMigrationOptions{})
+			if err == nil {
+				synchronousStop(t, newMgr)
+			}
+			WaitForBackgroundManagerHeartbeatDocRemoval(t, oldMgr)
+			require.NoError(t, err)
 		})
 	}
 }
