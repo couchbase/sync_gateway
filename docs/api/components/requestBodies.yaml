@@ -18,12 +18,6 @@ Role:
       schema:
         $ref: ./schemas.yaml#/Role
   description: Properties associated with a role
-OIDC-login-page-handler:
-  content:
-    application/json:
-      schema:
-        $ref: ./schemas.yaml#/OIDC-login-page-handler
-  description: Properties passed from the OpenID Connect mock login page to the handler
 Doc-body:
   content:
     application/json:

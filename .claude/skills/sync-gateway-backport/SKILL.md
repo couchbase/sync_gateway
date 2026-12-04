@@ -342,8 +342,6 @@ The repo's top-level `testing/` package is test-support code in its entirety —
 
 `base/leaky_bucket.go` and `base/leaky_datastore.go` are the odd ones out by name: they carry no test marker at all and live beside production `base` code, but they are the fault-injection wrappers that only `GetTestBucket`-style test setup ever constructs. No request path reaches them — treat them as test code.
 
-One name-based exception, which the grep above deliberately does not filter: **`rest/oidc_test_provider.go` is production code.** It backs the registered `/_oidc_testing` route, so it is reachable in a running deployment. A PR touching it is not test-only whatever its name suggests.
-
 When in doubt about a file the grep does not classify, ask whether any non-test caller reaches it. If yes, it is production.
 
 **A `go.mod` / `go.sum` change always disqualifies `test-only`**, even when every Go file in the diff is test-support code. A dependency bump changes what ships whatever the Go diff looks like, and it is the part of a backport most worth a careful review — the marker would invite the opposite. The command above already prints these paths; never add them to the filter to get an empty result.
@@ -392,7 +390,6 @@ gh pr edit <N> --body-file <file>   # file already ends with the footer line
 | Long body for a backport whose diff is almost the same as upstream — a summary of the fix, a bullet per file, the same adaptation explained twice | Run the changed-lines `diff`; write one short line per kind of difference, or no bullets at all if it is empty |
 | Footer lost when the body is rewritten to add deviations or a stack line | The footer is part of the body template — re-add it as the last line every time |
 | `test-only` withheld because the PR touches a test helper, `base/leaky_*.go`, or anything under `testing/` | Test-support code counts as test code, and the whole `testing/` package is test code by definition — see the pattern table. Only a real production file blocks the marker |
-| `test-only` on a PR touching `rest/oidc_test_provider.go` | Despite the name it backs the live `/_oidc_testing` route, so it is production |
 | `test-only` on a test-support-only diff that also bumps `go.mod` | A dependency bump ships. Check `go.mod`/`go.sum` separately — the `*.go` grep misses it |
 | Title says `(test-only)` but the body line is missing, or the reverse | Both come from the same check — set both or neither |
 | `(test-only)` suffix dropped by an auto-generated stacked PR title | Re-apply it with `gh pr edit N --title` after `gh stack submit` |

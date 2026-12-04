@@ -114,6 +114,9 @@ const (
 // prefix for the Authorization HTTP header.
 const BearerToken = "Bearer"
 
+// mockAuthServerKeyID is the key ID of the mock auth server's signing key.
+const mockAuthServerKeyID = "kid"
+
 // The mockAuthServer represents a mock OAuth2 server for verifying OpenID Connect client code.
 // It is not intended to be used as an actual OAuth 2 server. It lacks many features that would
 // be required in a classic implementation. See https://tools.ietf.org/html/rfc6749 to know more
@@ -138,6 +141,9 @@ type mockAuthServer struct {
 	// keys represents set of a public keys in JWK format that enable clients to validate
 	// a JSON Web Token (JWT) issued by this OpenID Connect Provider.
 	keys []jose.JSONWebKey
+
+	// privateKey is the key behind signer, for tests that need tokens with other JWS headers.
+	privateKey *rsa.PrivateKey
 }
 
 // options represents a set of settings to be configured on mock auth server
@@ -186,20 +192,31 @@ func (s *mockAuthServer) setupSignerWithKeys() error {
 	if err != nil {
 		return err
 	}
-	s.keys = []jose.JSONWebKey{{Key: &rsaPrivateKey.PublicKey, KeyID: "kid", Use: "sig"}}
+	s.keys = []jose.JSONWebKey{{Key: &rsaPrivateKey.PublicKey, KeyID: mockAuthServerKeyID, Use: "sig"}}
+	s.privateKey = rsaPrivateKey
 	return nil
 }
 
 // Start registers mock handlers and starts the mock OAuth server.
 // The caller should call Shutdown when finished, to shut it down.
 func (s *mockAuthServer) Start() {
+	s.server = httptest.NewServer(s.router())
+	s.URL = s.server.URL
+}
+
+// StartTLS is like Start, but serves HTTPS with a self-signed certificate.
+func (s *mockAuthServer) StartTLS() {
+	s.server = httptest.NewTLSServer(s.router())
+	s.URL = s.server.URL
+}
+
+func (s *mockAuthServer) router() *mux.Router {
 	router := mux.NewRouter()
 	router.HandleFunc(auth.GetStandardDiscoveryEndpoint("/{provider}"), s.discoveryHandler).Methods(http.MethodGet)
 	router.HandleFunc("/{provider}/auth", s.authHandler).Methods(http.MethodGet, http.MethodPost)
 	router.HandleFunc("/{provider}/token", s.tokenHandler).Methods(http.MethodPost)
 	router.HandleFunc("/{provider}/keys", s.keysHandler).Methods(http.MethodGet)
-	s.server = httptest.NewServer(router)
-	s.URL = s.server.URL
+	return router
 }
 
 // Shutdown shuts down the underlying httptest server and blocks
@@ -547,6 +564,9 @@ func TestOpenIDConnectAuthCodeFlow(t *testing.T) {
 		forceAuthError      forceError
 		forceRefreshError   forceError
 		requireExistingUser bool
+		tls                 bool // serve the mock auth server over HTTPS with a self-signed certificate
+		tlsSkipVerify       bool
+		disablePasswordAuth bool
 	}
 	tests := []test{
 		{
@@ -826,6 +846,35 @@ func TestOpenIDConnectAuthCodeFlow(t *testing.T) {
 				expectedErrorMessage: "State mismatch",
 			},
 			requireExistingUser: true,
+		}, {
+			name: "successful auth against a self-signed provider with oidc_tls_skip_verify",
+			providers: auth.OIDCProviderMap{
+				"foo": mockProviderWith("foo", mockProviderRegister{}, mockProviderUserPrefix{"foo"}),
+			},
+			defaultProvider: "foo",
+			authURL:         "/db/_oidc?provider=foo&offline=true",
+			tls:             true,
+			tlsSkipVerify:   true,
+		}, {
+			name: "unsuccessful auth against a self-signed provider without oidc_tls_skip_verify",
+			providers: auth.OIDCProviderMap{
+				"foo": mockProviderWith("foo", mockProviderRegister{}, mockProviderUserPrefix{"foo"}),
+			},
+			defaultProvider: "foo",
+			authURL:         "/db/_oidc?provider=foo&offline=true",
+			tls:             true,
+			forceAuthError: forceError{
+				expectedErrorCode:    http.StatusInternalServerError,
+				expectedErrorMessage: "Unable to obtain client for provider",
+			},
+		}, {
+			name: "successful auth with password auth disabled",
+			providers: auth.OIDCProviderMap{
+				"foo": mockProviderWith("foo", mockProviderRegister{}, mockProviderUserPrefix{"foo"}),
+			},
+			defaultProvider:     "foo",
+			authURL:             "/db/_oidc?provider=foo&offline=true",
+			disablePasswordAuth: true,
 		},
 	}
 
@@ -833,14 +882,22 @@ func TestOpenIDConnectAuthCodeFlow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockAuthServer, err := newMockAuthServer()
 			require.NoError(t, err, "Error creating mock oauth2 server")
-			mockAuthServer.Start()
+			if tc.tls {
+				mockAuthServer.StartTLS()
+			} else {
+				mockAuthServer.Start()
+			}
 			defer mockAuthServer.Shutdown()
 
 			mockAuthServer.options.issuer = mockAuthServer.URL + "/" + tc.defaultProvider
 			refreshProviderConfig(tc.providers, mockAuthServer.URL)
 
 			opts := auth.OIDCOptions{Providers: tc.providers, DefaultProvider: &tc.defaultProvider}
-			restTesterConfig := RestTesterConfig{DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{OIDCConfig: &opts}}}
+			restTesterConfig := RestTesterConfig{DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
+				OIDCConfig:          &opts,
+				Unsupported:         &db.UnsupportedOptions{OidcTlsSkipVerify: tc.tlsSkipVerify},
+				DisablePasswordAuth: new(tc.disablePasswordAuth),
+			}}}
 			restTester := NewRestTester(t, &restTesterConfig)
 			defer restTester.Close()
 
@@ -860,7 +917,9 @@ func TestOpenIDConnectAuthCodeFlow(t *testing.T) {
 			require.NoError(t, err, "Error creating new request")
 			jar, err := cookiejar.New(nil)
 			require.NoError(t, err, "Error creating new cookie jar")
-			client := &http.Client{Jar: jar}
+			// The client follows redirects to the mock auth server, so it must trust a self-signed certificate too.
+			client := base.GetHttpClient(tc.tls)
+			client.Jar = jar
 			response, err := client.Do(request)
 			require.NoError(t, err, "Error sending request")
 			defer func() { assert.NoError(t, response.Body.Close()) }()
@@ -1528,6 +1587,23 @@ func TestOpenIDConnectImplicitFlowEdgeCases(t *testing.T) {
 		require.NoError(t, err, "Error getting user from db")
 		assert.Equal(t, username, user.Name())
 		assert.Equal(t, "foo_noah@example.com", user.Email(), "Email is not updated")
+		deleteUser(t, restTester, username)
+	})
+
+	t.Run("new user authentication with a kid header", func(t *testing.T) {
+		signer, err := jose.NewSigner(
+			jose.SigningKey{Algorithm: jose.RS256, Key: mockAuthServer.privateKey},
+			(&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", mockAuthServerKeyID),
+		)
+		require.NoError(t, err)
+		claimSet := claimsAuthentic()
+		claimSet.primaryClaims.Issuer = mockAuthServer.options.issuer
+		token, err := jwt.Signed(signer).Claims(claimSet.primaryClaims).Claims(claimSet.secondaryClaims).Serialize()
+		require.NoError(t, err)
+		response, err := http.DefaultClient.Do(createOIDCRequest(t, mockSyncGatewayURL+"/db/_session", token))
+		require.NoError(t, err, "Error sending request with bearer token")
+		defer func() { assert.NoError(t, response.Body.Close()) }()
+		checkGoodAuthResponse(t, restTester, response, username)
 		deleteUser(t, restTester, username)
 	})
 
@@ -2683,131 +2759,93 @@ func TestOpenIDConnectProviderRemoval(t *testing.T) {
 // This test verifies the edge case of having two different OIDC providers with different role/channel configurations
 // but with UsernameClaim set in a way that means they create users with the same username, yet with different access.
 func TestOpenIDConnectIssuerChange(t *testing.T) {
-	base.RequireNumTestBuckets(t, 2)
-
 	base.SetUpTestLogging(t, base.LevelDebug, base.KeyAuth, base.KeyAccess, base.KeyHTTP)
 	const (
 		testDocName = "testDoc"
 		subject     = "frodo"
+		clientID    = "sync_gateway"
 	)
 
-	ctx := base.TestCtx(t)
-	// We need to create two different sync gateways, so that we have two different OIDC issuers to test with.
-	// Note that we set the OIDC config after the mock SG is running, because we need to know its URL for the issuer field
-	tb1 := base.GetTestBucket(t)
-	defer tb1.Close(ctx)
-	rt1Config := RestTesterConfig{
-		DatabaseConfig:   &DatabaseConfig{DbConfig: DbConfig{}},
-		CustomTestBucket: tb1,
+	servers := newMockAuthServers(t, "test", "test2")
+	for name, server := range servers {
+		server.options.issuer = server.URL + "/" + name
 	}
-	rt1 := NewRestTesterDefaultCollection(t, &rt1Config) // CBG-2618: fix collection channel access
-	defer rt1.Close()
 
-	msg1 := httptest.NewServer(rt1.TestPublicHandler())
-	defer msg1.Close()
-
-	rt2 := NewRestTesterDefaultCollection(t, // CBG-2618: fix collection channel access
+	rt := NewRestTesterDefaultCollection(t, // CBG-2618: fix collection channel access
 		&RestTesterConfig{DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
-			Unsupported: &db.UnsupportedOptions{
-				OidcTestProvider: &db.OidcTestProviderOptions{
-					Enabled: true,
+			OIDCConfig: &auth.OIDCOptions{
+				Providers: auth.OIDCProviderMap{
+					"test": &auth.OIDCProvider{
+						JWTConfigCommon: auth.JWTConfigCommon{
+							Issuer:   servers["test"].options.issuer,
+							ClientID: new(clientID),
+							Register: true,
+							// this UsernameClaim is critical - we'll generate two users from two different OIDC issuers but with the same username
+							UsernameClaim: "username",
+							ChannelsClaim: "channels",
+						},
+					},
+					"test2": &auth.OIDCProvider{
+						JWTConfigCommon: auth.JWTConfigCommon{
+							Issuer:        servers["test2"].options.issuer,
+							ClientID:      new(clientID),
+							Register:      true,
+							UsernameClaim: "username",
+						},
+					},
 				},
 			},
 		}}})
-	defer rt2.Close()
-	msg2 := httptest.NewServer(rt2.TestPublicHandler())
-	defer msg2.Close()
-
-	// We need to update the config now because there's a chicken-and-egg problem - we need to know the ports of the mock
-	// sync gateways for the issuer fields
-	newCfg := rt1.DatabaseConfig.DbConfig
-	newCfg.OIDCConfig = &auth.OIDCOptions{
-		Providers: auth.OIDCProviderMap{
-			"test": &auth.OIDCProvider{
-				JWTConfigCommon: auth.JWTConfigCommon{
-					Issuer:   fmt.Sprintf("%s/%s/_oidc_testing", msg1.URL, rt1.DatabaseConfig.Name),
-					ClientID: new("sync_gateway"),
-					Register: true,
-					// this UsernameClaim is critical - we'll generate two users from two different OIDC issuers but with the same username
-					UsernameClaim: "username",
-					ChannelsClaim: "channels",
-				},
-			},
-			"test2": &auth.OIDCProvider{
-				JWTConfigCommon: auth.JWTConfigCommon{
-					Issuer:        fmt.Sprintf("%s/%s/_oidc_testing", msg2.URL, rt2.DatabaseConfig.Name),
-					ClientID:      new("sync_gateway"),
-					Register:      true,
-					UsernameClaim: "username",
-				},
-			},
-		},
-	}
-	updateReqJSON, err := json.Marshal(&newCfg)
-	require.NoError(t, err, "Failed to marshal update request body")
-	testRes := rt1.SendAdminRequest(http.MethodPut, fmt.Sprintf("/%s/_config", rt1Config.DatabaseConfig.Name), string(updateReqJSON))
-	RequireStatus(t, testRes, http.StatusCreated)
+	defer rt.Close()
+	sgServer := httptest.NewServer(rt.TestPublicHandler())
+	defer sgServer.Close()
 
 	cookieJar, err := cookiejar.New(nil)
 	require.NoError(t, err)
 	httpClient := &http.Client{Jar: cookieJar}
 
-	testDocBody := struct {
-		Channels []string `json:"channels"`
-	}{
-		Channels: []string{"foo"},
-	}
-	testDocJSON, err := json.Marshal(testDocBody)
-	require.NoError(t, err, "Failed to marshal test doc payload")
-	tdRes := rt1.SendAdminRequest(http.MethodPut, fmt.Sprintf("/%s/%s", rt1.DatabaseConfig.Name, testDocName), string(testDocJSON))
+	tdRes := rt.SendAdminRequest(http.MethodPut, fmt.Sprintf("/%s/%s", rt.GetDatabase().Name, testDocName), `{"channels": ["foo"]}`)
 	RequireStatus(t, tdRes, http.StatusCreated)
 
-	jwt, err := createJWTWithExtraClaims(subject, fmt.Sprintf("%s/%s/_oidc_testing", msg1.URL, rt1.DatabaseConfig.Name), AuthState{TokenTTL: time.Hour}, map[string]any{
-		"username": "frodo",
-		"channels": "foo",
-	})
-	require.NoError(t, err, "Failed to create test JWT")
-	base.DebugfCtx(base.TestCtx(t), base.KeyAll, "Test JWT: %v", jwt)
+	makeToken := func(server *mockAuthServer, extraClaims map[string]any) string {
+		token, err := server.makeToken(claimSet{
+			primaryClaims: jwt.Claims{
+				Subject:  subject,
+				Audience: jwt.Audience{clientID},
+				IssuedAt: jwt.NewNumericDate(time.Now()),
+				Expiry:   jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			},
+			secondaryClaims: extraClaims,
+		})
+		require.NoError(t, err, "Failed to create test JWT")
+		return token
+	}
 
-	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/%s/_session", msg1.URL, rt1.DatabaseConfig.Name), bytes.NewReader([]byte("{}")))
-	require.NoError(t, err, "Failed to create test session request")
-	req.Header.Set("Authorization", BearerToken+" "+jwt)
-	res, err := httpClient.Do(req)
-	require.NoError(t, err, "Failed to execute test session request")
-	assert.NoError(t, res.Body.Close())
-	require.Equal(t, http.StatusOK, res.StatusCode, "Bad session request status")
+	// signs in with the token, then returns the status of a request for the test doc
+	getTestDocStatus := func(token string) int {
+		req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/%s/_session", sgServer.URL, rt.GetDatabase().Name), bytes.NewReader([]byte("{}")))
+		require.NoError(t, err, "Failed to create test session request")
+		req.Header.Set("Authorization", BearerToken+" "+token)
+		res, err := httpClient.Do(req)
+		require.NoError(t, err, "Failed to execute test session request")
+		assert.NoError(t, res.Body.Close())
+		require.Equal(t, http.StatusOK, res.StatusCode, "Bad session request status")
 
-	// Now, with that session, try to get the test doc
-	req, err = http.NewRequest(http.MethodGet, fmt.Sprintf("%s/%s/%s", msg1.URL, rt1.DatabaseConfig.Name, testDocName), nil)
-	require.NoError(t, err, "Failed to create test doc request")
-	req.Header.Add("Authorization", BearerToken+" "+jwt)
-	res, err = httpClient.Do(req)
-	require.NoError(t, err, "Failed to send test doc request")
-	assert.NoError(t, res.Body.Close())
-	assert.Equal(t, http.StatusOK, res.StatusCode, "No access")
+		req, err = http.NewRequest(http.MethodGet, fmt.Sprintf("%s/%s/%s", sgServer.URL, rt.GetDatabase().Name, testDocName), nil)
+		require.NoError(t, err, "Failed to create test doc request")
+		req.Header.Add("Authorization", BearerToken+" "+token)
+		res, err = httpClient.Do(req)
+		require.NoError(t, err, "Failed to send test doc request")
+		assert.NoError(t, res.Body.Close())
+		return res.StatusCode
+	}
+
+	token := makeToken(servers["test"], map[string]any{"username": subject, "channels": "foo"})
+	assert.Equal(t, http.StatusOK, getTestDocStatus(token), "No access")
 
 	// Now sign in again with a different issuer but the same username
-	jwt, err = createJWTWithExtraClaims(subject, fmt.Sprintf("%s/%s/_oidc_testing", msg2.URL, rt2.DatabaseConfig.Name), AuthState{TokenTTL: time.Hour}, map[string]any{
-		"username": "frodo",
-	})
-	require.NoError(t, err, "Failed to create test JWT")
-	base.DebugfCtx(base.TestCtx(t), base.KeyAll, "Test JWT: %v", jwt)
-
-	req, err = http.NewRequest(http.MethodPost, fmt.Sprintf("%s/%s/_session", msg1.URL, rt1.DatabaseConfig.Name), bytes.NewReader([]byte("{}")))
-	require.NoError(t, err, "Failed to create test session request")
-	req.Header.Set("Authorization", BearerToken+" "+jwt)
-	res, err = httpClient.Do(req)
-	require.NoError(t, err, "Failed to execute test session request")
-	assert.NoError(t, res.Body.Close())
-	require.Equal(t, http.StatusOK, res.StatusCode, "Bad session request status")
-
-	req, err = http.NewRequest(http.MethodGet, fmt.Sprintf("%s/%s/%s", msg1.URL, rt1.DatabaseConfig.Name, testDocName), nil)
-	require.NoError(t, err, "Failed to create test doc request")
-	req.Header.Add("Authorization", BearerToken+" "+jwt)
-	res, err = httpClient.Do(req)
-	require.NoError(t, err, "Failed to send test doc request")
-	assert.NoError(t, res.Body.Close())
-	assert.Equal(t, http.StatusForbidden, res.StatusCode, "Shouldn't have access")
+	token = makeToken(servers["test2"], map[string]any{"username": subject})
+	assert.Equal(t, http.StatusForbidden, getTestDocStatus(token), "Shouldn't have access")
 }
 
 func TestPutDBConfigOIDC(t *testing.T) {
@@ -2856,26 +2894,22 @@ func TestPutDBConfigOIDC(t *testing.T) {
 	resp.RequireStatus(http.StatusCreated)
 
 	// Now check with a valid OIDC issuer
+	authServer := startProviderServer(t, "test")
 	validOIDCConfig := fmt.Sprintf(
 		`{
 			"bucket": "%s",
 			"index": {"num_replicas": 0},
 			"use_views": %t,
-			"unsupported": {
-				"oidc_test_provider": {
-					"enabled": true
-				}
-			},
 			"oidc": {
 				"providers": {
 					"test": {
-						"issuer": "http://%s/db/_oidc_testing",
+						"issuer": "%s",
 						"client_id": "sync_gateway"
 					}
 				}
 			}
 		}`,
-		tb.GetName(), base.TestsDisableGSI(), mustGetServerAddr(t, sc, publicServer),
+		tb.GetName(), base.TestsDisableGSI(), authServer.options.issuer,
 	)
 
 	resp = BootstrapAdminRequest(t, sc, http.MethodPut, "/db/_config", validOIDCConfig)

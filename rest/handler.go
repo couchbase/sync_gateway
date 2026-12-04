@@ -1031,24 +1031,6 @@ func (h *handler) setUserForPublicAuth(dbCtx *db.DatabaseContext) (base.AuditFie
 			}
 			return auditFields, err
 		}
-
-		/*
-		* If unsupported/oidc testing is enabled
-		* and this is a call on the token endpoint
-		* and the username and password match those in the oidc default provider config
-		* then authorize this request
-		 */
-		if strings.HasSuffix(h.rq.URL.Path, "/_oidc_testing/token") && dbCtx.Options.UnsupportedOptions != nil &&
-			dbCtx.Options.UnsupportedOptions.OidcTestProvider != nil && dbCtx.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-			if username, password := h.getBasicAuth(); username != "" && password != "" {
-				provider := dbCtx.Options.OIDCOptions.Providers.GetProviderForIssuer(h.ctx(), issuerUrlForDB(h, dbCtx.Name), testProviderAudiences)
-				if provider != nil && provider.ValidationKey != nil {
-					if base.ValDefault(provider.ClientID, "") == username && *provider.ValidationKey == password {
-						return base.AuditFields{base.AuditFieldAuthMethod: "basic"}, nil
-					}
-				}
-			}
-		}
 	}
 
 	// Check basic auth first
