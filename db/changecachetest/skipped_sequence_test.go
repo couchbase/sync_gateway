@@ -11,6 +11,8 @@ licenses/APL2.txt.
 package changecachetest
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -222,27 +224,6 @@ func TestIsSequenceSkipped(t *testing.T) {
 			assert.True(t, skippedList.Contains(60000))
 			assert.True(t, skippedList.Contains(70000))
 			assert.True(t, skippedList.Contains(65000))
-		})
-	}
-}
-
-func BenchmarkContainsFunction(b *testing.B) {
-	benchmarks := []struct {
-		name      string
-		inputList *db.SkippedSequenceSkiplist
-	}{
-		{name: "single_entries_large_slice", inputList: setupBenchmark(true, false)},
-		{name: "single_entries_small_slice", inputList: setupBenchmark(false, false)},
-		{name: "range_entries_large_slice", inputList: setupBenchmark(true, true)},
-		{name: "range_entries_small_slice", inputList: setupBenchmark(false, true)},
-	}
-	for _, bm := range benchmarks {
-		b.Run(bm.name, func(b *testing.B) {
-			loopNum := uint64(1)
-			for b.Loop() {
-				bm.inputList.Contains(loopNum * multiplier)
-				loopNum++
-			}
 		})
 	}
 }
@@ -1075,4 +1056,63 @@ func TestContainsAcrossRange(t *testing.T) {
 func isSingleEntry(entry skiplist.SkippedSequenceEntry) bool {
 	// if no star and end seq equal then it's a single entry
 	return entry.Start == entry.End
+}
+
+// BenchmarkSkippedSequenceContains measures WasSkipped across skipped list sizes. Ordering calls it under the change
+// cache lock for every sequence below nextSequence, so its cost adds to the lock hold. Keys are scattered, as late
+// arrivals are, so lookups don't walk the same path.
+func BenchmarkSkippedSequenceContains(b *testing.B) {
+	const numKeys = 1 << 16 // scattered lookup keys, cycled through
+	sizes := []uint64{1_000, 100_000, 1_000_000, 10_000_000}
+	if testing.Short() {
+		sizes = []uint64{1_000}
+	}
+	for _, size := range sizes {
+		for _, rangeEntries := range []bool{false, true} {
+			kind := "single"
+			if rangeEntries {
+				kind = "range"
+			}
+			// Each list is built inside its own sub-benchmark, so selecting one doesn't build the others.
+			b.Run(fmt.Sprintf("%s_%d", kind, size), func(b *testing.B) {
+				// Entry i starts at i*multiplier; a range covers i*multiplier through i*multiplier+2, so +1 is inside
+				// an entry of either kind and +4 is between entries.
+				skippedList := db.NewSkippedSequenceSkiplist()
+				for i := uint64(1); i <= size; i++ {
+					start := i * multiplier
+					if rangeEntries {
+						_ = skippedList.PushSkippedSequenceEntry(db.NewSkippedSequenceRangeEntry(start, start+2))
+					} else {
+						_ = skippedList.PushSkippedSequenceEntry(db.NewSingleSkippedSequenceEntry(start))
+					}
+				}
+				rng := rand.New(rand.NewPCG(1, 2))
+				entries := make([]uint64, numKeys)
+				for k := range entries {
+					entries[k] = (rng.Uint64N(size) + 1) * multiplier
+				}
+				for _, lookup := range []struct {
+					name   string
+					offset uint64
+					want   bool
+				}{
+					{name: "hit", offset: 0, want: true},
+					{name: "miss", offset: 4, want: false},
+				} {
+					if rangeEntries && lookup.want {
+						lookup.offset = 1
+					}
+					b.Run(lookup.name, func(b *testing.B) {
+						i := 0
+						for b.Loop() {
+							if skippedList.Contains(entries[i%numKeys]+lookup.offset) != lookup.want {
+								b.Fatal("unexpected lookup result")
+							}
+							i++
+						}
+					})
+				}
+			})
+		}
+	}
 }

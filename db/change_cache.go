@@ -78,12 +78,11 @@ type changeCache struct {
 	stopped               base.AtomicBool               // Set by the Stop method
 	skippedSeqs           *SkippedSequenceSkiplist      // Skipped sequences still pending on the DCP caching feed
 	removeSkippedHook     func(seq uint64)              // Called with each sequence that leaves skippedSeqs on arrival, so tests can observe late arrivals. Read and called under the lock.
-	released              []*LogEntry                   // Entries released by ordering during the current lock hold, waiting for _dispatchReleased. Guarded by the lock; empty between holds.
+	_released             []*LogEntry                   // Entries released by ordering, in release order, waiting to be cut into runs by _dispatchReleased. Guarded by the lock; empty between holds.
+	_releasedHead         int                           // Index in _released of the first entry not yet cut into a run. Guarded by the lock.
 	tracker               *dispatchtracker.Tracker      // Retires runs in ticket order and gives the watermark. Created by Init.
 	runSize               int                           // Maximum number of entries in one run: dispatchtracker.RunSize, smaller in tests.
 	nextTicket            uint64                        // Ticket for the next run. Guarded by the lock; starts at 1.
-	releaseBudget         int                           // Entries the current lock hold may still release: one run's worth for each free tracker slot. Guarded by the lock; set at the start of each hold.
-	numPartialDrains      uint64                        // Lock holds that left releasable entries in pending because their budget ran out. Guarded by the lock. TODO: CBG-6120 - publish as the dispatch_partial_drains stat.
 	retiredScratch        []*[]channels.ID              // Reused to collect the buffers of runs the tracker retires. Guarded by the lock.
 	lock                  sync.RWMutex                  // Coordinates access to struct fields
 	options               CacheOptions                  // Cache config
@@ -687,12 +686,9 @@ func (c *changeCache) _orderUnusedRange(ctx context.Context, fromSequence, toSeq
 		//
 		// Waking as the range arrives would send the wake with the watermark at 100.
 		//
-		// This is the only ordering call in its hold, so the entry is first in the release and only a resumed drain,
-		// of higher sequences, can follow it. It ends an inner run only at a run size of 1, and that run's
-		// releasedThrough, the range's end, is then below the watermark, which only ever rises.
+		// The range may land anywhere in its run, behind higher sequences; _cutRun's releasedThrough allows for that.
 		if removed {
-			c.released = append(c.released, &LogEntry{Sequence: fromSequence, EndSequence: toSequence, UnusedSequence: true})
-			c.releaseBudget--
+			c._released = append(c._released, &LogEntry{Sequence: fromSequence, EndSequence: toSequence, UnusedSequence: true})
 		}
 	} else if fromSequence >= c.nextSequence {
 		// whole range to pending
@@ -821,10 +817,9 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 	//   - recentSequences for rapidly updated documents
 	//   - principal mutations that don't increment sequence
 	// We can cancel processing early in these scenarios.
-	// Check if this is a duplicate of an already processed sequence
-	if sequence < c.nextSequence && !change.Skipped {
-		// check for presence in skippedSeqs, it's possible that change.skipped can be marked false in recent sequence handling
-		// but this change is subsequently pushed to skipped before acquiring cache mutex in this function
+	// Below nextSequence, only a late arrival still in skippedSeqs is released. WasSkipped is checked whatever the
+	// Skipped flag says, because DocChanged sets the flag without the lock.
+	if sequence < c.nextSequence {
 		if !c.WasSkipped(sequence) {
 			base.DebugfCtx(ctx, base.KeyCache, "  Ignoring duplicate of #%d", sequence)
 			return
@@ -864,14 +859,8 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 			c._releasePending(ctx)
 		}
 	} else if sequence > c.initialSequence.Load() {
-		// Out-of-order sequence received!
-		// Remove from skipped sequence queue
-		if !change.Skipped {
-			// Error removing from skipped sequences
-			base.DebugfCtx(ctx, base.KeyCache, "  Received unexpected out-of-order change - not in skippedSeqs (seq %d, expecting %d) doc %q / %q", sequence, c.nextSequence, base.UD(change.DocID), change.RevID)
-		} else {
-			base.DebugfCtx(ctx, base.KeyCache, "  Received previously skipped out-of-order change (seq %d, expecting %d) doc %q / %q ", sequence, c.nextSequence, base.UD(change.DocID), change.RevID)
-		}
+		// Out-of-order sequence received. The duplicate check above has confirmed it is still in skippedSeqs.
+		base.DebugfCtx(ctx, base.KeyCache, "  Received previously skipped out-of-order change (seq %d, expecting %d) doc %q / %q ", sequence, c.nextSequence, base.UD(change.DocID), change.RevID)
 
 		c._releaseEntry(change)
 		// The run holding it removes it from skipped once it is cached (see dispatchRun), so that lowSequence doesn't
@@ -884,40 +873,19 @@ func (c *changeCache) _orderEntry(ctx context.Context, change *LogEntry) {
 }
 
 // orderAndDispatch is the single lock hold every ordering entry point goes through. order decides what is
-// released, within a budget of one run for each free tracker slot, then _dispatchReleased caches it before the lock
-// is released, so no other ordering call can observe a released entry that isn't cached yet.
-//
-// A hold whose budget ran out leaves releasable entries at the front of pending. No arrival will match them, since
-// they have already arrived, so every hold resumes that drain once order returns, whatever order did.
+// released, then _dispatchReleased caches it before the lock is released, so no other ordering call can observe a
+// released entry that isn't cached yet.
 func (c *changeCache) orderAndDispatch(ctx context.Context, order func()) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	c.releaseBudget = int(c.tracker.Capacity()-c.tracker.InFlight(c.nextTicket)) * c.runSize
 	order()
-	// Several of order's paths never drain pending: a document landing in pending behind a gap, a duplicate, a late
-	// sequence, an unused range removed from skippedSeqs. Any of them may follow a hold that ran out of budget, so the
-	// drain is resumed here. When order did drain, this is a no-op: a drain cut short by the budget leaves none to
-	// spend, and one stopped at a gap leaves nothing releasable.
-	if !c.logsDisabled && c.releaseBudget > 0 && c._pendingReleasable() {
-		c._releasePending(ctx)
-	}
-	if c.releaseBudget <= 0 && c._pendingReleasable() {
-		c.numPartialDrains++
-	}
 	c._dispatchReleased(ctx)
 	c._setPublishedNextSequence()
 }
 
-// _pendingReleasable reports whether the oldest pending entry can be released now, without waiting for anything to
-// arrive. Outside a drain cut short by its budget, a drain always leaves the oldest pending entry above
-// nextSequence. Callers must hold c.lock.
-func (c *changeCache) _pendingReleasable() bool {
-	return len(c.pendingLogs) > 0 && c.pendingLogs[0].Sequence <= c.nextSequence
-}
-
-// _releaseEntry moves the ordering state past change and queues it for dispatch at the end of the lock hold, using
-// one unit of the hold's budget. It doesn't touch the channel caches. Callers must hold c.lock.
+// _releaseEntry moves the ordering state past change and queues it for dispatch at the end of the lock hold. It
+// doesn't touch the channel caches. Callers must hold c.lock.
 func (c *changeCache) _releaseEntry(change *LogEntry) {
 	if change.Sequence >= c.nextSequence {
 		c.nextSequence = change.Sequence + 1
@@ -927,21 +895,16 @@ func (c *changeCache) _releaseEntry(change *LogEntry) {
 		c.nextSequence = change.EndSequence + 1
 	}
 	delete(c.receivedSeqs, change.Sequence)
-	c.released = append(c.released, change)
-	c.releaseBudget--
+	c._released = append(c._released, change)
 }
 
 // _releasePending releases the first change(s) from pendingLogs if they're the next sequence.  If not, and we've been
 // waiting too long for nextSequence, move nextSequence to skipped queue. Released entries are cached by
-// _dispatchReleased at the end of the lock hold.
-//
-// It stops when the hold's budget runs out, leaving the rest in pending for a later hold to resume. The check comes
-// before any other, so a sequence the budget holds back is never pushed to skipped: the skip only applies when the
-// oldest pending entry is not the next sequence. Callers must hold c.lock.
+// _dispatchReleased at the end of the lock hold. Callers must hold c.lock.
 func (c *changeCache) _releasePending(ctx context.Context) {
 	var isNext bool
 
-	for len(c.pendingLogs) > 0 && c.releaseBudget > 0 {
+	for len(c.pendingLogs) > 0 {
 		oldestPending := c.pendingLogs[0]
 		isNext = oldestPending.Sequence == c.nextSequence
 
