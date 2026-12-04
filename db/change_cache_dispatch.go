@@ -16,7 +16,11 @@ import (
 
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
+	"github.com/couchbase/sync_gateway/db/dispatchtracker"
 )
+
+// DefaultDispatchWorkers is the number of goroutines that cache released runs into the channel caches.
+const DefaultDispatchWorkers = 8
 
 // maxPooledNotifyBufferIDs caps the capacity of a notify buffer returned to the pool. A run touching many channels
 // grows its buffer, and pooling that buffer would pin its memory for as long as the pool keeps it, so it is dropped
@@ -49,27 +53,117 @@ func putNotifyBuffer(buf *[]channels.ID) {
 	notifyBufferPool.Put(buf)
 }
 
-// dispatchRun is up to runSize entries released by one lock hold, with everything needed to cache them and retire
-// them in release order.
-type dispatchRun struct {
-	ticket          uint64      // Position in release order, from 1. Runs retire in ticket order whatever order they finish in.
-	releasedThrough uint64      // The watermark may move here once this run and every earlier run are cached.
-	entries         []*LogEntry // The released entries, in release order.
+// runEntriesPool holds the slices runs carry their entries in. Each holds at most dispatchtracker.RunSize pointers,
+// and is cleared before it goes back so the pool doesn't keep entries alive.
+var runEntriesPool = sync.Pool{
+	New: func() any {
+		entries := make([]*LogEntry, 0, dispatchtracker.RunSize)
+		return &entries
+	},
 }
 
-// _dispatchReleased caches the released entries run by run, in release order, then empties the queue for the next
-// hold. Each run's slots are cleared once cached, so the reused backing array doesn't keep entries alive.
-// Callers must hold c.lock.
-//
-// TODO: CBG-6120 - send the runs to consumer goroutines, waiting for tracker room before each cut.
+// getRunEntries returns an empty slice from the pool that can hold n entries.
+func getRunEntries(n int) *[]*LogEntry {
+	entries := runEntriesPool.Get().(*[]*LogEntry)
+	if cap(*entries) < n {
+		// Only a test's run size can exceed the pooled capacity.
+		*entries = make([]*LogEntry, 0, n)
+	}
+	return entries
+}
+
+// putRunEntries clears entries and returns it to the pool.
+func putRunEntries(entries *[]*LogEntry) {
+	if entries == nil || cap(*entries) > dispatchtracker.RunSize {
+		return
+	}
+	clear(*entries)
+	*entries = (*entries)[:0]
+	runEntriesPool.Put(entries)
+}
+
+// dispatchRun is up to runSize released entries, with what a worker needs to cache and retire them. Its entries are
+// copied out of c._released at the cut, so the worker can read them after the lock hold has ended.
+type dispatchRun struct {
+	ticket          uint64       // Position in release order, from 1. Runs retire in ticket order whatever order they finish in.
+	releasedThrough uint64       // The watermark may move here once this run and every earlier run are cached.
+	entries         *[]*LogEntry // The released entries, in release order. Pooled, so held by pointer, and returned to the pool once the run is cached.
+}
+
+// lateInFlight holds the late sequences ordering has released whose run hasn't yet removed them from skippedSeqs.
+// Ordering adds under c.lock and the worker removes after RemoveSkipped, so the duplicate check finds a released late
+// sequence in one or the other (see _orderEntry). Its own mutex keeps workers off c.lock.
+type lateInFlight struct {
+	mu   sync.Mutex
+	seqs map[uint64]struct{}
+}
+
+func (l *lateInFlight) add(seq uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.seqs[seq] = struct{}{}
+}
+
+func (l *lateInFlight) remove(seq uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.seqs, seq)
+}
+
+func (l *lateInFlight) contains(seq uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.seqs[seq]
+	return ok
+}
+
+// _dispatchReleased cuts the released entries into runs, in release order, and sends each to the dispatch workers. A
+// run is cut only when the tracker has room for its ticket; otherwise the hold waits on admitCond, which releases
+// c.lock. Other holds can release more meanwhile, and whichever wakes first cuts the next run. It returns once every
+// released entry is cut, including those, so nothing stays in c._released between holds and DCP feels the
+// backpressure. If the cache stops during a wait, what is left is dropped. Callers must hold c.lock.
 func (c *changeCache) _dispatchReleased(ctx context.Context) {
 	for c._releasedHead < len(c._released) {
-		run := c._cutRun()
-		c.dispatchRun(ctx, run)
-		clear(run.entries)
+		if !c.tracker.HasRoom(c.nextTicket) {
+			if !c._waitForRoom() {
+				break
+			}
+			// Another hold may have cut every entry left while this one waited.
+			continue
+		}
+		c._sendRun(ctx, c._cutRun())
 	}
+	// Every slot up to _releasedHead was cleared as it was cut, and only a stop leaves any after it.
+	clear(c._released[c._releasedHead:])
 	c._released = c._released[:0]
 	c._releasedHead = 0
+}
+
+// _waitForRoom waits on admitCond until the tracker has room for the next ticket, and reports false if the cache
+// stopped instead. admitWaiters is raised before the tracker is checked: a worker retiring a run moves the tracker's
+// head and then reads admitWaiters, so either this check sees the room or the worker sees the waiter and broadcasts,
+// and as it broadcasts under c.lock, the waiter is already in Wait. Callers must hold c.lock.
+func (c *changeCache) _waitForRoom() bool {
+	c.admitWaiters.Add(1)
+	defer c.admitWaiters.Add(-1)
+	for !c.tracker.HasRoom(c.nextTicket) {
+		if c.stopped.IsTrue() {
+			return false
+		}
+		c.admitCond.Wait()
+	}
+	return true
+}
+
+// _sendRun hands run to the dispatch workers. The queue has room for every run the tracker can hold, and run has a
+// ticket, so the send never blocks while c.lock is held. Callers must hold c.lock.
+func (c *changeCache) _sendRun(ctx context.Context, run dispatchRun) {
+	select {
+	case c.dispatchQueue <- run:
+	default:
+		base.AssertfCtx(ctx, "change cache dispatch queue full with %d runs at ticket %d: the queue must hold every run the tracker can", len(c.dispatchQueue), run.ticket)
+		c.dispatchQueue <- run
+	}
 }
 
 // _cutRun cuts the next run, of at most runSize entries, from the front of the released entries not yet cut, and
@@ -82,38 +176,62 @@ func (c *changeCache) _dispatchReleased(ctx context.Context) {
 //     ranges can follow higher sequences in the queue, so that may be anywhere in the run, and below an earlier
 //     run's; the tracker keeps the highest among the runs it retires.
 //
+// The entries are copied into a pooled slice the run owns and their slots in c._released cleared, so the run can
+// outlive the lock hold and c._released doesn't keep cut entries alive.
 // Callers must hold c.lock, and there must be entries left to cut.
 func (c *changeCache) _cutRun() dispatchRun {
 	start := c._releasedHead
 	end := min(start+c.runSize, len(c._released))
+	entries := getRunEntries(end - start)
+	*entries = append(*entries, c._released[start:end]...)
+	clear(c._released[start:end])
 	run := dispatchRun{
 		ticket:  c.nextTicket,
-		entries: c._released[start:end],
+		entries: entries,
 	}
 	c.nextTicket++
 	c._releasedHead = end
 	if end == len(c._released) {
 		run.releasedThrough = c.nextSequence - 1
 	} else {
-		for _, entry := range run.entries {
+		for _, entry := range *entries {
 			run.releasedThrough = max(run.releasedThrough, entry.Sequence, entry.EndSequence)
 		}
 	}
 	return run
 }
 
-// dispatchRun caches run's entries and retires the run. The publish cursor is raised before any channel cache lookup,
-// so a cache created concurrently is either found or starts above the run (see addChannelCache).
+// dispatchWorker caches the runs it receives from the dispatch queue until the cache stops. Runs still queued then
+// are dropped: the database is going offline. scratch collects the buffers of the runs each retire passes, and is
+// reused across runs.
+func (c *changeCache) dispatchWorker(ctx context.Context) {
+	defer c.dispatchWorkersWG.Done()
+	var scratch []*[]channels.ID
+	for {
+		select {
+		case <-c.terminator:
+			return
+		case run := <-c.dispatchQueue:
+			scratch = c.dispatchRun(ctx, run, scratch)
+		}
+	}
+}
+
+// dispatchRun caches run's entries and retires the run, on a dispatch worker without c.lock, and returns scratch for
+// the next run. The publish cursor is raised before any channel cache lookup, so a cache created concurrently is
+// either found or starts above the run (see addChannelCache).
 //
 // An unused entry wakes request_plus waiters once, when the run is readable. A late sequence leaves skippedSeqs only
-// after the run's inserts, so the stable sequence cannot pass it before it is cached.
-//
-// TODO: CBG-6120 - this becomes the consumer's body, and runs without c.lock.
-func (c *changeCache) dispatchRun(ctx context.Context, run dispatchRun) {
+// after the run's inserts, so the stable sequence cannot pass it before it is cached, and only then leaves
+// lateInFlight, an order the duplicate check in _orderEntry relies on.
+func (c *changeCache) dispatchRun(ctx context.Context, run dispatchRun, scratch []*[]channels.ID) []*[]channels.ID {
+	if c.dispatchRunHook != nil {
+		c.dispatchRunHook(run.ticket)
+	}
 	c.channelCache.advancePublishCursor(run.releasedThrough)
 	buf := getNotifyBuffer()
 	notifyUnused := false
-	for _, change := range run.entries {
+	for _, change := range *run.entries {
 		if change.UnusedSequence {
 			notifyUnused = true
 			continue
@@ -135,28 +253,38 @@ func (c *changeCache) dispatchRun(ctx context.Context, run dispatchRun) {
 		*buf = append(*buf, unusedSeqChannelID)
 	}
 
-	for _, change := range run.entries {
+	for _, change := range *run.entries {
 		if !change.Skipped {
 			continue
 		}
 		if err := c.RemoveSkipped(change.Sequence); err != nil {
 			base.DebugfCtx(ctx, base.KeyCache, "Error removing skipped sequence: #%d from cache: %v", change.Sequence, err)
+		} else if c.removeSkippedHook != nil {
+			c.removeSkippedHook(run.ticket, change.Sequence)
 		}
+		c.lateInFlight.remove(change.Sequence)
 	}
+	putRunEntries(run.entries)
 
-	c.retire(ctx, run.ticket, run.releasedThrough, buf)
+	scratch = c.retire(ctx, run.ticket, run.releasedThrough, buf, scratch)
+	c.runsDispatched.Add(1)
+	return scratch
 }
 
 // retire records that run ticket is cached. If that lets the tracker retire one or more runs, the watermark moves to
 // the highest releasedThrough among them first, and only then are their channels merged for notification, so a woken
 // changes feed always finds the entries it was woken for. The buffers go back to the pool once merged.
 //
-// TODO: CBG-6120 - runs on consumer goroutines, each with its own scratch slice in place of c.retiredScratch.
-func (c *changeCache) retire(ctx context.Context, ticket, releasedThrough uint64, buf *[]channels.ID) {
-	retired, watermark := c.tracker.Complete(ctx, ticket, releasedThrough, buf, c.retiredScratch[:0])
-	c.retiredScratch = retired
+// The raise and merge happen after the tracker's lock is released, so a later retire can publish first: A retires runs
+// 1-3, then B retires run 4 and raises the watermark before A does. That's safe, as the watermark only rises and each
+// worker merges only after its own raise, so a woken feed still finds what it was woken for.
+//
+// Retiring frees tracker room, so a waiting ordering hold is woken; that takes c.lock, so only when one is waiting.
+// scratch collects the retired buffers and is returned for reuse.
+func (c *changeCache) retire(ctx context.Context, ticket, releasedThrough uint64, buf *[]channels.ID, scratch []*[]channels.ID) []*[]channels.ID {
+	retired, watermark := c.tracker.Complete(ctx, ticket, releasedThrough, buf, scratch[:0])
 	if len(retired) == 0 {
-		return
+		return retired
 	}
 	c.channelCache.updateHighCacheSequence(watermark)
 	c.notifyAcc.MergeBuffers(retired)
@@ -164,4 +292,16 @@ func (c *changeCache) retire(ctx context.Context, ticket, releasedThrough uint64
 		putNotifyBuffer(b)
 	}
 	clear(retired)
+	if c.admitWaiters.Load() > 0 {
+		c.wakeAdmitWaiters()
+	}
+	return retired
+}
+
+// wakeAdmitWaiters wakes every ordering hold waiting for tracker room. Broadcasting under c.lock means a waiter that
+// raised admitWaiters is already in Wait, so it can't miss the wake.
+func (c *changeCache) wakeAdmitWaiters() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.admitCond.Broadcast()
 }

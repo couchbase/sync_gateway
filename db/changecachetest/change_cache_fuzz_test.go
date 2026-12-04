@@ -52,6 +52,7 @@ type fuzzCache interface {
 	SkippedSeqsForTest(t testing.TB) *db.SkippedSequenceSkiplist
 	SequenceStateForTest(t testing.TB, ctx context.Context) (nextSequence, maxStable uint64, skipped []uint64)
 	SetDispatchLimitsForTest(tb testing.TB, runSize int, capacity uint64)
+	SetDispatchWorkersForTest(tb testing.TB, workers int)
 	DispatchStateForTest(tb testing.TB) (numPending int, nextTicket uint64)
 	Start(initialSequence uint64) error
 	Stop(ctx context.Context)
@@ -228,11 +229,14 @@ func (h *fuzzHarness) start() {
 
 	cache := db.NewChangeCacheForTest(t)
 	require.NoError(t, cache.Init(ctx, h.env.dbContext, channelCache, &options, h.env.dbContext.MetadataKeys))
-	// Init leaves the cache locked until Start, and its background tasks take that lock before they call the hook, so
-	// installing it here is ordered before every call. After Start it would race them. The same goes for the limits.
+	// The dispatch workers read the hook and the limits without a lock, and only start in Start, so they are set here.
 	cache.SetRemoveSkippedHookForTest(t, h.recordSkippedRemoved)
 	// Tiny limits cut every release into many runs, and wrap tickets around the tracker, all the time.
 	cache.SetDispatchLimitsForTest(t, h.cfg.RunSize, uint64(h.cfg.TrackerCapacity))
+	// One worker caches runs in ticket order, which the late-log check relies on: it expects sequences to leave the
+	// skipped list in the order they were released.
+	// TODO: CBG-6120 - run cfg.Consumers workers, and check the removal order per run rather than across runs.
+	cache.SetDispatchWorkersForTest(t, 1)
 	require.NoError(t, cache.Start(0))
 	h.cache = cache
 
@@ -274,9 +278,9 @@ func (h *fuzzHarness) recordNotification(chans channels.Set) {
 	h.trackNotification(chans)
 }
 
-// recordSkippedRemoved is the cache's hook for a sequence leaving the skipped list on arrival. It is called from
-// cache code with the cache's lock held, so it only records.
-func (h *fuzzHarness) recordSkippedRemoved(seq uint64) {
+// recordSkippedRemoved is the cache's hook for a sequence leaving the skipped list on arrival. It is called on a
+// dispatch worker, possibly several at once, so it only records, under skippedLock.
+func (h *fuzzHarness) recordSkippedRemoved(_, seq uint64) {
 	h.skippedLock.Lock()
 	defer h.skippedLock.Unlock()
 	h.skippedRemoved = append(h.skippedRemoved, seq)
@@ -661,6 +665,9 @@ func (h *fuzzHarness) deliver(ev *fuzzEvent) {
 	case eventPrincipal:
 		h.cache.ProcessPrincipalDocForTest(h.t, h.env.ctx, ev.docID, ev.json, ev.isUser, received)
 	}
+	// Let the dispatch workers cache everything the delivery released before checking. Idle workers wait on the
+	// dispatch queue, which is durably blocking, so this returns once every run is cached and retired.
+	synctest.Wait()
 	h.checkLateLog(ev)
 	h.checkNoNeedlessWait(nextBefore)
 }

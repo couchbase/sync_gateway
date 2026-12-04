@@ -35,6 +35,7 @@ func TestChangeCacheNotifiesUnusedSequences(t *testing.T) {
 		ProcessEntryForTest(tb testing.TB, ctx context.Context, change *db.LogEntry)
 		SkippedSeqsForTest(tb testing.TB) *db.SkippedSequenceSkiplist
 		GetMaxStableCachedForTest(tb testing.TB, ctx context.Context) uint64
+		WaitForDispatchForTest(tb testing.TB)
 		Stop(ctx context.Context)
 	}
 	type testCache struct {
@@ -81,11 +82,19 @@ func TestChangeCacheNotifiesUnusedSequences(t *testing.T) {
 		})
 		return tc
 	}
-	unused := func(tc *testCache, seq uint64) {
+	// unused, unusedRange and processEntry deliver to the cache and wait for its dispatch workers to cache what that
+	// released, so the checks that follow see what the delivery did.
+	unused := func(t *testing.T, tc *testCache, seq uint64) {
 		tc.cache.DocChanged(sgbucket.FeedEvent{Synchronous: true, Key: []byte(tc.metaKeys.UnusedSeqKey(seq)), CollectionID: tc.collectionID}, db.DocTypeUnusedSeq)
+		tc.cache.WaitForDispatchForTest(t)
 	}
-	unusedRange := func(tc *testCache, from, to uint64) {
+	unusedRange := func(t *testing.T, tc *testCache, from, to uint64) {
 		tc.cache.DocChanged(sgbucket.FeedEvent{Synchronous: true, Key: []byte(tc.metaKeys.UnusedSeqRangeKey(from, to)), CollectionID: tc.collectionID}, db.DocTypeUnusedSeqRange)
+		tc.cache.WaitForDispatchForTest(t)
+	}
+	processEntry := func(t *testing.T, tc *testCache, change *db.LogEntry) {
+		tc.cache.ProcessEntryForTest(t, tc.ctx, change)
+		tc.cache.WaitForDispatchForTest(t)
 	}
 	// requireUnusedWake flushes and requires exactly one notification, naming the unused key and stamped with
 	// wantWatermark. Nothing else moves the watermark in these tests, so its value at the flush is exact.
@@ -99,19 +108,19 @@ func TestChangeCacheNotifiesUnusedSequences(t *testing.T) {
 
 	t.Run("a buffered unused sequence wakes waiters only once it is released", func(t *testing.T) {
 		tc := newCache(t, nil)
-		unused(tc, 102)
+		unused(t, tc, 102)
 		require.Empty(t, tc.notified.flush(t), "102 is held behind 101, so nothing is readable yet")
 
-		unused(tc, 101)
+		unused(t, tc, 101)
 		requireUnusedWake(t, tc, 102, "releasing 101 releases 102 too, and waiters must be woken for both")
 	})
 
 	t.Run("a duplicate unused sequence does not wake waiters", func(t *testing.T) {
 		tc := newCache(t, nil)
-		unused(tc, 101)
+		unused(t, tc, 101)
 		requireUnusedWake(t, tc, 101, "101 is released on arrival")
 
-		unused(tc, 101)
+		unused(t, tc, 101)
 		assert.Empty(t, tc.notified.flush(t), "101 was already processed, so nothing new is readable")
 	})
 
@@ -128,7 +137,7 @@ func TestChangeCacheNotifiesUnusedSequences(t *testing.T) {
 			// inside the bubble, or the failure turns into a bubble deadlock.
 			defer tc.cache.Stop(ctx)
 
-			unused(tc, 102)
+			unused(t, tc, 102)
 			require.Empty(t, tc.notified.flush(t), "102 is held behind 101, so nothing is readable yet")
 
 			// Nothing else arrives: only the background task, skipping 101 once it has waited too long, releases 102.
@@ -145,12 +154,12 @@ func TestChangeCacheNotifiesUnusedSequences(t *testing.T) {
 		tc := newCache(t, func(o *db.CacheOptions) {
 			o.CachePendingSeqMaxNum = 0
 		})
-		tc.cache.ProcessEntryForTest(t, tc.ctx, db.MakeTestLogEntry(102, "doc102", "1-a"))
+		processEntry(t, tc, db.MakeTestLogEntry(102, "doc102", "1-a"))
 		require.True(t, tc.cache.SkippedSeqsForTest(t).Contains(101))
 		require.Equal(t, uint64(100), tc.cache.GetMaxStableCachedForTest(t, tc.ctx), "101 is skipped, so the stable sequence stops below it")
 		_ = tc.notified.flush(t)
 
-		unused(tc, 101)
+		unused(t, tc, 101)
 		require.False(t, tc.cache.SkippedSeqsForTest(t).Contains(101))
 		// The watermark was already 102, so the wake is sent as 101 is released from the skipped list, like any unused
 		// sequence that becomes readable.
@@ -162,19 +171,19 @@ func TestChangeCacheNotifiesUnusedSequences(t *testing.T) {
 		tc := newCache(t, func(o *db.CacheOptions) {
 			o.CachePendingSeqMaxNum = 0
 		})
-		tc.cache.ProcessEntryForTest(t, tc.ctx, db.MakeTestLogEntry(105, "doc105", "1-a"))
+		processEntry(t, tc, db.MakeTestLogEntry(105, "doc105", "1-a"))
 		require.True(t, tc.cache.SkippedSeqsForTest(t).Contains(101))
 		require.Equal(t, uint64(100), tc.cache.GetMaxStableCachedForTest(t, tc.ctx), "101-104 are skipped, so the stable sequence stops below them")
 		_ = tc.notified.flush(t)
 
-		unusedRange(tc, 101, 104)
+		unusedRange(t, tc, 101, 104)
 		require.False(t, tc.cache.SkippedSeqsForTest(t).Contains(101))
 		// No entry is released for the range, so the wake comes from the hold's final run. The watermark was already
 		// 105, since the hold that skipped 101-104 released 105.
 		requireUnusedWake(t, tc, 105, "101-104 left the skipped list")
 		assert.Equal(t, uint64(105), tc.cache.GetMaxStableCachedForTest(t, tc.ctx), "stable sequence when waiters are woken")
 
-		unusedRange(tc, 101, 104)
+		unusedRange(t, tc, 101, 104)
 		assert.Empty(t, tc.notified.flush(t), "101-104 are no longer skipped, so the repeated range makes nothing readable")
 	})
 }
