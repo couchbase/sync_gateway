@@ -399,48 +399,6 @@ func TestTimestampsManagerGetPurgeSequenceAfterTrims(t *testing.T) {
 	assert.Equal(t, uint64(200), tm.GetPurgeSequence(ctx))
 }
 
-// TestTimestampsManagerEntryDue makes sure that entryDue is true for an empty array or once the newest entry is older than the update frequency.
-func TestTimestampsManagerEntryDue(t *testing.T) {
-	now := time.Now()
-	// entryAge returns a single entry that is the given age old
-	entryAge := func(age time.Duration) []TimestampsSeqPair {
-		return []TimestampsSeqPair{{Seq: 1, Timestamp: now.Add(-age).Unix()}}
-	}
-	tests := []struct {
-		name          string
-		purgeInterval time.Duration
-		entries       []TimestampsSeqPair
-		expected      bool
-	}{
-		// a purge interval of NumTimestampsEntries hours gives an update frequency of one hour
-		{name: "empty array", purgeInterval: NumTimestampsEntries * time.Hour, entries: nil, expected: true},
-		{name: "newest entry within update frequency", purgeInterval: NumTimestampsEntries * time.Hour, entries: entryAge(30 * time.Minute), expected: false},
-		{name: "newest entry older than update frequency", purgeInterval: NumTimestampsEntries * time.Hour, entries: entryAge(90 * time.Minute), expected: true},
-		{name: "newest entry exactly update frequency old", purgeInterval: NumTimestampsEntries * time.Hour, entries: entryAge(time.Hour), expected: true},
-		// a purge interval of one hour would give one minute, so the update frequency is raised to the 10 minute minimum
-		{name: "minimum update frequency, entry within it", purgeInterval: time.Hour, entries: entryAge(5 * time.Minute), expected: false},
-		{name: "minimum update frequency, entry older than it", purgeInterval: time.Hour, entries: entryAge(15 * time.Minute), expected: true},
-		{
-			name:          "only the newest entry counts",
-			purgeInterval: NumTimestampsEntries * time.Hour,
-			entries: []TimestampsSeqPair{
-				{Seq: 1, Timestamp: now.Add(-5 * time.Hour).Unix()},
-				{Seq: 2, Timestamp: now.Add(-10 * time.Minute).Unix()},
-			},
-			expected: false,
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			tm := NewTimestampsManager(TimestampsMgrOpts{
-				purgeIntervalFunc: func() time.Duration { return test.purgeInterval },
-			})
-			tm.timestampsSeqArray.Store(&TimestampsSeqArray{Timestamps: test.entries})
-			assert.Equal(t, test.expected, tm.entryDue())
-		})
-	}
-}
-
 // TestTimestampsManagerUpdateFrequency makes sure that the update frequency splits the purge interval across
 // NumTimestampsEntries with a 10 minute minimum, and that a test override replaces it.
 func TestTimestampsManagerUpdateFrequency(t *testing.T) {
@@ -847,7 +805,6 @@ func TestTimestampsManagerJoinExistingCluster(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, tsDoc.Timestamps, 1)
 		assert.Equal(t, tsDoc, *tm2.timestampsSeqArray.Load())
-		assert.False(t, tm2.entryDue())
 	}
 
 	t.Run("document exists before Start", func(t *testing.T) {
@@ -926,7 +883,6 @@ func TestTimestampsManagerCancelledAddEntryLoadsOtherNodeEntry(t *testing.T) {
 	tm2.updateTimestampsArray(TimestampsSeqArray{Timestamps: []TimestampsSeqPair{
 		{Seq: 0, Timestamp: time.Now().Add(-2 * time.Hour).Unix()},
 	}})
-	require.True(t, tm2.entryDue())
 
 	// node 1's entry is within the update frequency, so node 2 adds nothing and loads node 1's entry
 	require.NoError(t, tm2.addEntry(ctx))
@@ -936,7 +892,6 @@ func TestTimestampsManagerCancelledAddEntryLoadsOtherNodeEntry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, tsDoc.Timestamps, 1)
 	assert.Equal(t, tsDoc, *tm2.timestampsSeqArray.Load())
-	assert.False(t, tm2.entryDue())
 }
 
 // clockStart is the fixed time at which the clocks of the clock tests start.
@@ -991,7 +946,7 @@ func getTimestampsDoc(t *testing.T, ctx context.Context, metadataStore base.Data
 }
 
 // TestTimestampsManagerUpdateFrequencyBoundary makes sure that an entry is added exactly when the newest entry is one
-// update frequency old, and that entryDue agrees with addEntry at that boundary.
+// update frequency old.
 func TestTimestampsManagerUpdateFrequencyBoundary(t *testing.T) {
 	testBucket := base.GetTestBucket(t)
 	ctx := base.TestCtx(t)
@@ -1004,12 +959,11 @@ func TestTimestampsManagerUpdateFrequencyBoundary(t *testing.T) {
 	tests := []struct {
 		name        string
 		elapsed     time.Duration
-		due         bool
 		expectedLen int
 	}{
-		{name: "one second before the boundary", elapsed: updateFrequency - time.Second, due: false, expectedLen: 1},
-		{name: "exactly at the boundary", elapsed: updateFrequency, due: true, expectedLen: 2},
-		{name: "one second after the boundary", elapsed: updateFrequency + time.Second, due: true, expectedLen: 2},
+		{name: "one second before the boundary", elapsed: updateFrequency - time.Second, expectedLen: 1},
+		{name: "exactly at the boundary", elapsed: updateFrequency, expectedLen: 2},
+		{name: "one second after the boundary", elapsed: updateFrequency + time.Second, expectedLen: 2},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1020,7 +974,6 @@ func TestTimestampsManagerUpdateFrequencyBoundary(t *testing.T) {
 			tm.updateTimestampsArray(TimestampsSeqArray{Timestamps: slices.Clone(newest)})
 			clock.Advance(test.elapsed)
 
-			assert.Equal(t, test.due, tm.entryDue())
 			require.NoError(t, tm.addEntry(ctx))
 			assert.Len(t, getTimestampsDoc(t, ctx, metadataStore, metaKeys).Timestamps, test.expectedLen)
 		})

@@ -202,37 +202,26 @@ func (tm *TimestampsManager) checkInterval() time.Duration {
 	return timestampsCheckInterval
 }
 
-// entryDue returns true if the in-memory array is empty, or if its newest entry is at least the update frequency old.
-func (tm *TimestampsManager) entryDue() bool {
-	now := tm.nowFunc().Unix()
-	tsArray := tm.timestampsSeqArray.Load()
-	return tsArray.isDue(now, tm.updateFrequency())
-}
-
-// checkEntry adds an entry if the in-memory array shows that one is due, so that most checks make no KV call. An error
-// is logged rather than returned, because NewBackgroundTask stops on an error; the array still shows the entry as due,
-// so the next check retries.
-func (tm *TimestampsManager) checkEntry(ctx context.Context) error {
-	if err := tm.addEntry(ctx); err != nil {
-		base.WarnfCtx(ctx, "Unable to add timestamps entry, retrying in %v: %v", tm.checkInterval(), err)
-	}
-	return nil
-}
-
 // updateTimestampsArray replaces the in-memory array. The pointer is swapped atomically, so readers never see a partial update.
 func (tm *TimestampsManager) updateTimestampsArray(timestampArray TimestampsSeqArray) {
 	tm.timestampsSeqArray.Store(&timestampArray)
 }
 
-// Start calls addEntry: it loads the document into memory, or writes the in-memory array (empty on a new node)
-// if the document is missing. It then starts the background task that runs every check interval.
+// Start calls addEntry: it loads the document into memory, or writes the in-memory array (or a first entry on a new
+// node) if the document is missing. It then starts the background task that calls addEntry every check interval.
 func (tm *TimestampsManager) Start(ctx context.Context) error {
 	err := tm.addEntry(ctx)
 	if err != nil {
 		base.WarnfCtx(ctx, "error while adding entry: %v", err)
 	}
 
-	bgt, err := NewBackgroundTask(ctx, "TimestampsSequenceManager", tm.checkEntry, tm.checkInterval(), tm.terminator)
+	// NewBackgroundTask stops on an error, so log it and retry on the next run
+	bgt, err := NewBackgroundTask(ctx, "TimestampsSequenceManager", func(ctx context.Context) error {
+		if err := tm.addEntry(ctx); err != nil {
+			base.WarnfCtx(ctx, "Unable to add timestamps entry, retrying in %v: %v", tm.checkInterval(), err)
+		}
+		return nil
+	}, tm.checkInterval(), tm.terminator)
 	if err != nil {
 		base.WarnfCtx(ctx, "error starting TimestampsSequenceManager: %v", err)
 		return err
