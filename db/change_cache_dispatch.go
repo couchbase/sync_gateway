@@ -13,6 +13,7 @@ package db
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
@@ -82,6 +83,24 @@ func putRunEntries(entries *[]*LogEntry) {
 	runEntriesPool.Put(entries)
 }
 
+// dispatchBackpressureLogInterval is how often a spell of waiting for tracker room is logged again while it lasts.
+const dispatchBackpressureLogInterval = time.Minute
+
+// dispatchBackpressureQuietPeriod is how long ordering must go without waiting for tracker room before a spell of
+// waiting is logged as over. Without it, a tracker hovering at capacity would log a start and an end every few holds.
+const dispatchBackpressureQuietPeriod = 10 * time.Second
+
+// dispatchBackpressure tracks a spell of ordering holds waiting for tracker room, so it is logged when it starts, at
+// most once per dispatchBackpressureLogInterval while it lasts, and when it ends, rather than once per wait.
+type dispatchBackpressure struct {
+	since       time.Time     // When the spell's first wait started; zero when there is no spell.
+	lastLogged  time.Time     // When the spell was last logged.
+	lastWaitEnd time.Time     // When the spell's most recent wait ended.
+	waits       int           // Waits in the spell.
+	waitTime    time.Duration // Time spent waiting in the spell, summed across holds.
+	quietPeriod time.Duration // dispatchBackpressureQuietPeriod, shorter in tests.
+}
+
 // dispatchRun is up to runSize released entries, with what a worker needs to cache and retire them. Its entries are
 // copied out of c._released at the cut, so the worker can read them after the lock hold has ended.
 type dispatchRun struct {
@@ -125,7 +144,7 @@ func (l *lateInFlight) contains(seq uint64) bool {
 func (c *changeCache) _dispatchReleased(ctx context.Context) {
 	for c._releasedHead < len(c._released) {
 		if !c.tracker.HasRoom(c.nextTicket) {
-			if !c._waitForRoom() {
+			if !c._waitForRoom(ctx) {
 				break
 			}
 			// Another hold may have cut every entry left while this one waited.
@@ -137,15 +156,29 @@ func (c *changeCache) _dispatchReleased(ctx context.Context) {
 	clear(c._released[c._releasedHead:])
 	c._released = c._released[:0]
 	c._releasedHead = 0
+	c._endBackpressureIfQuiet(ctx)
 }
 
 // _waitForRoom waits on admitCond until the tracker has room for the next ticket, and reports false if the cache
 // stopped instead. admitWaiters is raised before the tracker is checked: a worker retiring a run moves the tracker's
 // head and then reads admitWaiters, so either this check sees the room or the worker sees the waiter and broadcasts,
-// and as it broadcasts under c.lock, the waiter is already in Wait. Callers must hold c.lock.
-func (c *changeCache) _waitForRoom() bool {
+// and as it broadcasts under c.lock, the waiter is already in Wait.
+//
+// A call that has to wait counts as one admission wait however often it is woken, as another hold can take the room
+// a retire freed.
+// Callers must hold c.lock.
+func (c *changeCache) _waitForRoom(ctx context.Context) bool {
 	c.admitWaiters.Add(1)
 	defer c.admitWaiters.Add(-1)
+	if c.tracker.HasRoom(c.nextTicket) {
+		return true
+	}
+	start := time.Now()
+	c._beginAdmissionWait(ctx, start)
+	defer func() {
+		// Wait has taken c.lock back by the time this runs.
+		c._endAdmissionWait(time.Now(), start)
+	}()
 	for !c.tracker.HasRoom(c.nextTicket) {
 		if c.stopped.IsTrue() {
 			return false
@@ -153,6 +186,45 @@ func (c *changeCache) _waitForRoom() bool {
 		c.admitCond.Wait()
 	}
 	return true
+}
+
+// _beginAdmissionWait counts a wait for tracker room, and logs the spell of waiting it starts or, at most once per
+// dispatchBackpressureLogInterval, that the spell is still going. Callers must hold c.lock.
+func (c *changeCache) _beginAdmissionWait(ctx context.Context, now time.Time) {
+	c.db.DbStats.Cache().DispatchAdmissionWaits.Add(1)
+	bp := &c.backpressure
+	inFlight := c.tracker.InFlight(c.nextTicket)
+	switch {
+	case bp.since.IsZero():
+		bp.since, bp.lastLogged = now, now
+		base.InfofCtx(ctx, base.KeyCache, "Change cache waiting for room to cache sequences, with %d of %d runs in flight: caching is behind the incoming changes, which are held until it catches up", inFlight, c.tracker.Capacity())
+	case now.Sub(bp.lastLogged) >= dispatchBackpressureLogInterval:
+		bp.lastLogged = now
+		base.InfofCtx(ctx, base.KeyCache, "Change cache still waiting for room to cache sequences after %v, with %d of %d runs in flight: %d waits totalling %v so far", now.Sub(bp.since), inFlight, c.tracker.Capacity(), bp.waits, bp.waitTime)
+	}
+	base.DebugfCtx(ctx, base.KeyCache, "Change cache waiting for room for run %d, with %d of %d runs in flight", c.nextTicket, inFlight, c.tracker.Capacity())
+}
+
+// _endAdmissionWait records a wait for tracker room that began at start. Callers must hold c.lock.
+func (c *changeCache) _endAdmissionWait(now, start time.Time) {
+	waited := now.Sub(start)
+	c.db.DbStats.Cache().DispatchAdmissionWaitTime.Add(waited.Nanoseconds())
+	bp := &c.backpressure
+	bp.waits++
+	bp.waitTime += waited
+	bp.lastWaitEnd = now
+}
+
+// _endBackpressureIfQuiet logs the end of a spell of waiting for tracker room once no hold is waiting and none has
+// for the quiet period. The spell is reported as ending when its last wait did, as the hold that notices can come
+// later. Callers must hold c.lock.
+func (c *changeCache) _endBackpressureIfQuiet(ctx context.Context) {
+	bp := &c.backpressure
+	if bp.since.IsZero() || c.admitWaiters.Load() > 0 || c.stopped.IsTrue() || time.Since(bp.lastWaitEnd) < bp.quietPeriod {
+		return
+	}
+	base.InfofCtx(ctx, base.KeyCache, "Change cache no longer waiting for room to cache sequences after %v: %d waits totalling %v", bp.lastWaitEnd.Sub(bp.since), bp.waits, bp.waitTime)
+	*bp = dispatchBackpressure{quietPeriod: bp.quietPeriod}
 }
 
 // _sendRun hands run to the dispatch workers. The queue has room for every run the tracker can hold, and run has a
@@ -188,6 +260,10 @@ func (c *changeCache) _cutRun() dispatchRun {
 	run := dispatchRun{
 		ticket:  c.nextTicket,
 		entries: entries,
+	}
+	if c.tracker.InFlight(c.nextTicket) == 0 {
+		// The tracker is empty, so this run is the head from now; see headAge.
+		c.markHead()
 	}
 	c.nextTicket++
 	c._releasedHead = end
@@ -225,6 +301,9 @@ func (c *changeCache) dispatchWorker(ctx context.Context) {
 // after the run's inserts, so the stable sequence cannot pass it before it is cached, and only then leaves
 // lateInFlight, an order the duplicate check in _orderEntry relies on.
 func (c *changeCache) dispatchRun(ctx context.Context, run dispatchRun, scratch []*[]channels.ID) []*[]channels.ID {
+	busy := c.db.DbStats.Cache().DispatchWorkersBusy
+	busy.Add(1)
+	defer busy.Add(-1)
 	if c.dispatchRunHook != nil {
 		c.dispatchRunHook(run.ticket)
 	}
@@ -286,6 +365,8 @@ func (c *changeCache) retire(ctx context.Context, ticket, releasedThrough uint64
 	if len(retired) == 0 {
 		return retired
 	}
+	// The head moved, so the new head run starts holding the watermark back now; see headAge.
+	c.markHead()
 	c.channelCache.updateHighCacheSequence(watermark)
 	c.notifyAcc.MergeBuffers(retired)
 	for _, b := range retired {
@@ -304,4 +385,43 @@ func (c *changeCache) wakeAdmitWaiters() {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.admitCond.Broadcast()
+}
+
+// markHead records that the tracker's head run became the oldest in flight now, for headAge. It stores the monotonic
+// time since initTime, so a wall clock change can't make the head age negative or jump.
+func (c *changeCache) markHead() {
+	c.headSince.Store(time.Since(c.initTime).Nanoseconds())
+}
+
+// headAge is how long the tracker's head run has held the watermark back, given inFlight runs; zero with nothing in
+// flight. A run becomes the head when a retire moves the head to it or when it is cut into an empty tracker, and both
+// call markHead: without the second, the first run after an idle spell would report the whole spell as its age.
+// A stored zero is a real mark, from a cut in the clock's first tick after initTime, which a coarse clock makes
+// likely. Runs in flight always have a mark, set under c.lock by the cut into the empty tracker; stats readers hold
+// c.lock too.
+func (c *changeCache) headAge(inFlight uint64) time.Duration {
+	if inFlight == 0 {
+		return 0
+	}
+	return max(time.Since(c.initTime)-time.Duration(c.headSince.Load()), 0)
+}
+
+// _updateDispatchStats sets the dispatch gauges. Computed when stats are read, so dispatch pays nothing for them.
+// Callers must hold c.lock, for reading at least.
+func (c *changeCache) _updateDispatchStats() {
+	if c.tracker == nil {
+		return
+	}
+	stats := c.db.DbStats.Cache()
+	inFlight := c.tracker.InFlight(c.nextTicket)
+	stats.DispatchRunsInFlight.Set(int64(inFlight))
+	stats.DispatchQueueDepth.Set(int64(len(c.dispatchQueue)))
+	stats.DispatchHeadAge.Set(c.headAge(inFlight).Nanoseconds())
+	// The watermark never passes nextSequence-1; the guard covers a cache that hasn't seen a sequence yet, whose
+	// nextSequence can be 0.
+	var lag uint64
+	if watermark := c.channelCache.GetHighCacheSequence(); c.nextSequence > watermark+1 {
+		lag = c.nextSequence - 1 - watermark
+	}
+	stats.DispatchWatermarkLag.Set(int64(lag))
 }

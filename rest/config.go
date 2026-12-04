@@ -270,6 +270,7 @@ type ChannelCacheConfig struct {
 	MinLength            *int    `json:"min_length,omitempty"`                 // Minimum number of entries maintained in cache per channel
 	ExpirySeconds        *int    `json:"expiry_seconds,omitempty"`             // Time (seconds) to keep entries in cache beyond the minimum retained
 	MaxRunsInFlight      *uint32 `json:"max_runs_in_flight,omitempty"`         // Maximum number of runs of sequences between ordering and channel caches; sized from max_num_pending when unset
+	DispatchWorkers      *int    `json:"dispatch_workers,omitempty"`           // Number of workers adding released sequences to the channel caches
 	DeprecatedQueryLimit *int    `json:"query_limit,omitempty"`                // Limit used for channel queries, if not specified by client DEPRECATED in favour of db.QueryPaginationLimit
 }
 
@@ -803,6 +804,10 @@ func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEditi
 					base.WarnfCtx(ctx, eeOnlyWarningMsg, "cache.channel_cache.max_runs_in_flight", *val, "sized from max_num_pending")
 					dbConfig.CacheConfig.ChannelCacheConfig.MaxRunsInFlight = nil
 				}
+				if val := dbConfig.CacheConfig.ChannelCacheConfig.DispatchWorkers; val != nil {
+					base.WarnfCtx(ctx, eeOnlyWarningMsg, "cache.channel_cache.dispatch_workers", *val, db.DefaultDispatchWorkers)
+					dbConfig.CacheConfig.ChannelCacheConfig.DispatchWorkers = nil
+				}
 			}
 
 			if dbConfig.CacheConfig.ChannelCacheConfig.MaxNumPending != nil && *dbConfig.CacheConfig.ChannelCacheConfig.MaxNumPending < 1 {
@@ -825,6 +830,9 @@ func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEditi
 			}
 			if dbConfig.CacheConfig.ChannelCacheConfig.MaxNumber != nil && *dbConfig.CacheConfig.ChannelCacheConfig.MaxNumber < db.MinimumChannelCacheMaxNumber {
 				multiError = multiError.Append(fmt.Errorf(minValueErrorMsg, "cache.channel_cache.max_number", db.MinimumChannelCacheMaxNumber))
+			}
+			if dbConfig.CacheConfig.ChannelCacheConfig.DispatchWorkers != nil && *dbConfig.CacheConfig.ChannelCacheConfig.DispatchWorkers < 1 {
+				multiError = multiError.Append(fmt.Errorf(minValueErrorMsg, "cache.channel_cache.dispatch_workers", 1))
 			}
 
 			// Compact watermark validation
