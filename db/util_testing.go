@@ -78,6 +78,13 @@ func (db *DatabaseContext) StartChangeCache(t *testing.T, ctx context.Context) {
 	db.mutationListener.OnChangeCallback = db.changeCache.DocChanged
 	db.changeCache.lock.Unlock()
 
+	// Start doesn't run here, as the cache takes its initial sequence from the first one it sees, so this starts the
+	// dispatch workers itself. Marking the cache started lets Stop shut them down.
+	if !db.changeCache.started.CompareAndSwap(false, true) {
+		t.Fatal("change cache already started")
+	}
+	db.changeCache.startDispatchWorkers()
+
 	// start broadcast goroutine
 	db.mutationListener.StartNotifierBroadcaster(ctx)
 }
@@ -1343,6 +1350,8 @@ func (db *DatabaseContext) RestartChangeListener(t testing.TB, flushCache bool) 
 	db.mutationListener.Stop(ctx)
 
 	if flushCache {
+		// The listener has stopped, so nothing more is released; let what was released finish caching first.
+		db.changeCache.WaitForDispatchForTest(t)
 		require.NoError(t, db.changeCache.Clear(ctx))
 	}
 	var err error
@@ -1727,8 +1736,16 @@ func (dbc *DatabaseContext) ChangeCacheForTest(_ testing.TB) *changeCache {
 }
 
 // ProcessEntryForTest handles a single entry as the caching feed does: it is cached, with any pending entries it
-// releases, or held in pending.
-func (c *changeCache) ProcessEntryForTest(_ testing.TB, ctx context.Context, change *LogEntry) {
+// releases, or held in pending. It waits for the dispatch workers, so the caller reads the caches as that entry left
+// them.
+func (c *changeCache) ProcessEntryForTest(tb testing.TB, ctx context.Context, change *LogEntry) {
+	c.processEntry(ctx, change)
+	c.WaitForDispatchForTest(tb)
+}
+
+// ProcessEntryNoWaitForTest is ProcessEntryForTest without the wait for the dispatch workers, for benchmarks and
+// concurrent writers, where waiting after each entry would serialise what the caller is measuring.
+func (c *changeCache) ProcessEntryNoWaitForTest(_ testing.TB, ctx context.Context, change *LogEntry) {
 	c.processEntry(ctx, change)
 }
 
@@ -1743,6 +1760,26 @@ func (c *changeCache) SetDispatchLimitsForTest(tb testing.TB, runSize int, capac
 	require.NoError(tb, err)
 	c.tracker = tracker
 	c.runSize = runSize
+	c.dispatchQueue = make(chan dispatchRun, tracker.Capacity())
+}
+
+// SetDispatchRunHookForTest installs a function a dispatch worker calls with each run's ticket before caching it, so a
+// test can hold a worker mid-run. Call between Init and Start, as the workers read it without a lock.
+func (c *changeCache) SetDispatchRunHookForTest(_ testing.TB, hook func(ticket uint64)) {
+	c.dispatchRunHook = hook
+}
+
+// WaitForDispatchForTest waits until every released entry has been cut into a run, and every run cached and retired,
+// watermark and notification merge included, so a test can read the caches as a synchronous dispatch would have left
+// them. A hold waiting on admitCond still has uncut entries in _released, so nextTicket alone isn't final.
+func (c *changeCache) WaitForDispatchForTest(tb testing.TB) {
+	tb.Helper()
+	require.EventuallyWithT(tb, func(collectT *assert.CollectT) {
+		c.lock.RLock()
+		defer c.lock.RUnlock()
+		assert.Empty(collectT, c._released, "released entries not yet cut into runs")
+		assert.Equal(collectT, c.nextTicket-1, c.runsDispatched.Load(), "runs cut but not yet retired")
+	}, 10*time.Second, time.Millisecond, "change cache dispatch didn't finish")
 }
 
 // DispatchStateForTest reports, under the lock, the number of entries waiting in pending and the ticket the next run
@@ -2099,10 +2136,10 @@ func UnusedSeqChannelIDForTest() channels.ID {
 }
 
 // SetRemoveSkippedHookForTest installs a function called with each sequence that leaves the skipped list because it
-// arrived late. It runs on the delivering goroutine with the cache's write lock held, so it must not call back into
-// the cache. Install it between Init and Start: Init leaves the cache locked until Start, and the cache reads the hook
-// only under that lock, so installing it after Start would race.
-func (c *changeCache) SetRemoveSkippedHookForTest(_ testing.TB, hook func(seq uint64)) {
+// arrived late, and the ticket of the run that removed it. A run removes its late sequences in release order, after
+// caching them. It runs on a dispatch worker, without the cache's lock, and several workers may call it at once.
+// Install it between Init and Start, as the workers read it without a lock.
+func (c *changeCache) SetRemoveSkippedHookForTest(_ testing.TB, hook func(ticket, seq uint64)) {
 	c.removeSkippedHook = hook
 }
 
