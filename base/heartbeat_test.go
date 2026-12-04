@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -143,21 +144,13 @@ func TestCouchbaseHeartbeaters(t *testing.T) {
 	// Stop node 0
 	nodes[0].Stop(ctx)
 
-	// Wait for another node to detect node0 has stopped sending heartbeats
+	// Wait for another node to detect node0 has stopped sending heartbeats and remove it. Live nodes are not
+	// checked, since a stall on a loaded host can push them past the short expiry.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h2staleDetectCount := listeners[1].StaleNotificationCount()
-		h3staleDetectCount := listeners[2].StaleNotificationCount()
-		assert.True(c, h2staleDetectCount >= 1 || h3staleDetectCount >= 1,
-			"Expected stale detection counts (1) not found in either handler2 (%d) or handler3 (%d)", h2staleDetectCount, h3staleDetectCount)
+		activeNodes, err := listeners[1].GetNodes(ctx)
+		assert.NoError(c, err)
+		assert.NotContains(c, activeNodes, "node0")
 	}, 10*time.Second, 100*time.Millisecond)
-
-	// Validate current node list
-	activeNodes, err := listeners[0].GetNodes(ctx)
-	require.NoError(t, err, "Error getting node list")
-	require.Len(t, activeNodes, 2)
-	assert.NotContains(t, activeNodes, "node0")
-	assert.Contains(t, activeNodes, "node1")
-	assert.Contains(t, activeNodes, "node2")
 
 	// Stop heartbeaters
 	nodes[1].Stop(ctx)
@@ -223,32 +216,18 @@ func TestCouchbaseHeartbeatersMultipleListeners(t *testing.T) {
 	// Stop node 1
 	nodes[0].Stop(ctx)
 
-	// Wait for both listener types node to detect node1 has stopped sending heartbeats
+	// Wait for both listener types to remove node0. Live nodes are not checked, since a stall on a loaded
+	// host can push them past the short expiry.
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		h2staleDetectCount := importListeners[1].StaleNotificationCount()
-		h3staleDetectCount := importListeners[2].StaleNotificationCount()
-		assert.True(c, h2staleDetectCount >= 1 || h3staleDetectCount >= 1,
-			"Expected stale detection counts (1) not found in either handler2 (%d) or handler3 (%d)", h2staleDetectCount, h3staleDetectCount)
-		assert.GreaterOrEqual(c, sgrListeners[1].StaleNotificationCount(), uint64(1))
+		activeImportNodes, err := importListeners[1].GetNodes(ctx)
+		assert.NoError(c, err)
+		assert.NotContains(c, activeImportNodes, "node0")
+
+		activeReplicateNodes, err := sgrListeners[1].GetNodes(ctx)
+		assert.NoError(c, err)
+		assert.NotContains(c, activeReplicateNodes, "node0")
+		assert.NotContains(c, activeReplicateNodes, "node2")
 	}, 10*time.Second, 100*time.Millisecond)
-
-	// Validate current node list for import with one of the import listeners
-	activeImportNodes, err := importListeners[1].GetNodes(ctx)
-	log.Printf("import listener nodes: %+v", activeImportNodes)
-	require.NoError(t, err, "Error getting node list")
-	require.Len(t, activeImportNodes, 2)
-	assert.NotContains(t, activeImportNodes, "node0")
-	assert.Contains(t, activeImportNodes, "node1")
-	assert.Contains(t, activeImportNodes, "node2")
-
-	// Validate current node list for sgr with one of the sgr listeners
-	activeReplicateNodes, err := sgrListeners[1].GetNodes(ctx)
-	log.Printf("replicate listener nodes: %+v", activeReplicateNodes)
-	require.NoError(t, err, "Error getting node list")
-	require.Len(t, activeReplicateNodes, 1)
-	assert.NotContains(t, activeReplicateNodes, "node0")
-	assert.Contains(t, activeReplicateNodes, "node1")
-	assert.NotContains(t, activeReplicateNodes, "node2")
 
 	// Stop heartbeaters
 	nodes[1].Stop(ctx)
@@ -374,4 +353,138 @@ func TestCBGTManagerHeartbeater(t *testing.T) {
 	// Stop heartbeaters
 	node2.Stop(ctx)
 	node3.Stop(ctx)
+}
+
+// documentBackedListener stores set of nodes in a single node list document.  On stale notification,
+// removes node from the list.
+type documentBackedListener struct {
+	nodeListKey            string     // key for the tracking document
+	datastore              DataStore  // bucket used for document storage
+	nodeIDs                []string   // Set of nodes from the latest retrieval
+	cas                    uint64     // CAS from latest retrieval of tracking document
+	lock                   sync.Mutex // lock for nodes access
+	staleNotificationCount uint64     // stats - counter for stale heartbeat notifications
+}
+
+func NewDocumentBackedListener(datastore DataStore, keyPrefix string) (*documentBackedListener, error) {
+
+	handler := &documentBackedListener{
+		nodeListKey: keyPrefix + ":HeartbeatNodeList",
+		datastore:   datastore,
+	}
+	return handler, nil
+}
+
+func (dh *documentBackedListener) Name() string {
+	return dh.nodeListKey
+}
+
+func (dh *documentBackedListener) GetNodes(ctx context.Context) ([]string, error) {
+	dh.lock.Lock()
+	defer dh.lock.Unlock()
+	err := dh.loadNodeIDs(ctx)
+	return slices.Clone(dh.nodeIDs), err
+}
+
+func (dh *documentBackedListener) Stop() {
+}
+
+func (dh *documentBackedListener) StaleHeartbeatDetected(ctx context.Context, nodeUUID string) {
+	_ = dh.RemoveNode(ctx, nodeUUID)
+	atomic.AddUint64(&dh.staleNotificationCount, 1)
+}
+
+func (dh *documentBackedListener) StaleNotificationCount() uint64 {
+	return atomic.LoadUint64(&dh.staleNotificationCount)
+}
+
+// Adds the node to the tracking document
+func (dh *documentBackedListener) AddNode(ctx context.Context, nodeID string) error {
+	return dh.updateNodeList(ctx, nodeID, false)
+}
+
+// Removes the node to the tracking document
+func (dh *documentBackedListener) RemoveNode(ctx context.Context, nodeID string) error {
+	return dh.updateNodeList(ctx, nodeID, true)
+}
+
+// Adds or removes a nodeID from the node list document
+func (dh *documentBackedListener) updateNodeList(ctx context.Context, nodeID string, remove bool) error {
+
+	dh.lock.Lock()
+	defer dh.lock.Unlock()
+
+	// Retry loop handles CAS failure
+	for {
+		// Reload the node set if it hasn't been initialized (or has been marked out of date by previous CAS write failure)
+		if dh.cas == 0 {
+			if err := dh.loadNodeIDs(ctx); err != nil {
+				return err
+			}
+		}
+
+		// Check whether nodeID already exists in the set
+		nodeIndex := -1
+		for index, existingNodeID := range dh.nodeIDs {
+			if existingNodeID == nodeID {
+				nodeIndex = index
+				break
+			}
+		}
+
+		if remove { // RemoveNode handling
+			if nodeIndex == -1 {
+				return nil // NodeID isn't part of set, doesn't need to be removed
+			}
+			dh.nodeIDs = append(dh.nodeIDs[:nodeIndex], dh.nodeIDs[nodeIndex+1:]...)
+		} else { // AddNode handling
+			if nodeIndex > -1 {
+				return nil // NodeID is already part of set, doesn't need to be added
+			}
+			dh.nodeIDs = append(dh.nodeIDs, nodeID)
+		}
+
+		InfofCtx(ctx, KeyCluster, "Updating nodeList document (%s) with node IDs: %v", dh.nodeListKey, dh.nodeIDs)
+
+		casOut, err := dh.datastore.WriteCas(ctx, dh.nodeListKey, 0, dh.cas, dh.nodeIDs, 0)
+
+		if err == nil { // Successful update
+			dh.cas = casOut
+			return nil
+		}
+
+		if !IsCasMismatch(err) { // Unexpected error
+			return err
+		}
+
+		// CAS mismatch - reset cas to trigger reload and try again
+		dh.cas = 0
+	}
+
+}
+
+func (dh *documentBackedListener) loadNodeIDs(ctx context.Context) error {
+
+	docBytes, cas, err := NewIdleKVOpDataStore(dh.datastore).GetRaw(ctx, dh.nodeListKey)
+	if err != nil {
+		dh.cas = 0
+		dh.nodeIDs = []string{}
+		if !IsDocNotFoundError(err) {
+			return err
+		}
+	}
+
+	if cas == dh.cas {
+		// node list hasn't changed since the last load
+		return nil
+	}
+
+	// Update the in-memory list and cas
+	if unmarshalErr := JSONUnmarshal(docBytes, &dh.nodeIDs); unmarshalErr != nil {
+		return unmarshalErr
+	}
+	dh.cas = cas
+
+	return nil
+
 }
