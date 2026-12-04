@@ -1898,6 +1898,53 @@ func TestTimestampsPurgeSequenceBeforeStartIgnoresRolledBackEntries(t *testing.T
 		"the fresh removal of channel A must stay in the channel set: %+v", stored.ChannelSet)
 }
 
+// TestTimestampsRollbackWhileRunningKeepsNewRemoval makes sure that a write on a running node does not compact the
+// channel removal that it creates, when the sequence counter rolled back below the entries in the in-memory array.
+func TestTimestampsRollbackWhileRunningKeepsNewRemoval(t *testing.T) {
+	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
+	db, ctx := setupTimestampsTestDB(t, base.GetTestBucket(t), DatabaseContextOptions{
+		ClientPartitionWindow:          &purgeInterval,
+		EnableChannelHistoryCompaction: true,
+	}, time.Now)
+	defer db.Close(ctx)
+	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
+	_, err := collection.UpdateSyncFun(ctx, channels.DocChannelsSyncFunction)
+	require.NoError(t, err)
+	tm := db.TimestampsManager
+	seqKey := db.MetadataKeys.SyncSeqKey()
+
+	// the running node loads an expired entry at the current sequence
+	const rolledBackSeq = 1000
+	db.sequences.releaseUnusedSequences(ctx)
+	currentSeq, err := base.GetCounter(ctx, db.MetadataStore, seqKey)
+	require.NoError(t, err)
+	_, err = db.MetadataStore.Incr(ctx, seqKey, rolledBackSeq-currentSeq, 0, 0)
+	require.NoError(t, err)
+	tm.CreateTSDocForTest(t, ctx, TimestampsSeqArray{Timestamps: []TimestampsSeqPair{
+		{Seq: rolledBackSeq, Timestamp: time.Now().Add(-purgeInterval - time.Hour).Unix()},
+	}})
+	require.NoError(t, tm.addEntry(ctx))
+	require.Equal(t, uint64(rolledBackSeq), tm.GetPurgeSequence(ctx))
+
+	// the counter rolls back while the in-memory array still holds the entry at rolledBackSeq
+	require.NoError(t, db.MetadataStore.SetRaw(ctx, seqKey, 0, nil, []byte("10")))
+	db.sequences.releaseUnusedSequences(ctx)
+
+	const docID = "doc1"
+	revID, _, err := collection.Put(ctx, docID, Body{"channels": []string{"A", "B"}})
+	require.NoError(t, err)
+	_, doc, err := collection.Put(ctx, docID, Body{"channels": []string{"B"}, BodyRev: revID})
+	require.NoError(t, err)
+	require.Less(t, doc.Sequence, uint64(rolledBackSeq), "precondition: the removal of A must be below the rolled back entry")
+
+	stored, err := collection.GetDocument(ctx, docID, DocUnmarshalAll)
+	require.NoError(t, err)
+	_, inChannels := stored.Channels["A"]
+	assert.True(t, inChannels, "the fresh removal of channel A must stay in the channels map: %v", stored.Channels)
+	assert.True(t, slices.ContainsFunc(stored.ChannelSet, func(entry ChannelSetEntry) bool { return entry.Name == "A" && entry.End != 0 }),
+		"the fresh removal of channel A must stay in the channel set: %+v", stored.ChannelSet)
+}
+
 // TestTimestampsManagerStartAddEntryError makes sure that if the addEntry in Start fails, the purge sequence comes from
 // the timestamps document without a wait for the next check of the background task.
 func TestTimestampsManagerStartAddEntryError(t *testing.T) {

@@ -2923,7 +2923,8 @@ func (col *DatabaseCollectionWithUser) documentUpdateFunc(
 	}
 
 	if col.dbCtx.Options.EnableChannelHistoryCompaction {
-		if purgeSeq := col.dbCtx.TimestampsManager.GetPurgeSequence(ctx); purgeSeq != 0 {
+		// a purge sequence at or above this write's sequence means that the sequence counter rolled back
+		if purgeSeq := col.dbCtx.TimestampsManager.GetPurgeSequence(ctx); purgeSeq != 0 && purgeSeq < doc.Sequence {
 			if compactedChannels := doc.CompactHistory(purgeSeq, nil); len(compactedChannels) > 0 {
 				base.DebugfCtx(ctx, base.KeyCRUD, "updateDoc(%q): Compacted channel history at purge sequence %d for channels %s",
 					base.UD(doc.ID), purgeSeq, base.UD(compactedChannels))
