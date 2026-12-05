@@ -1625,9 +1625,14 @@ func (h *handler) handleDeleteDB() error {
 	dbName := h.PathVar("db")
 
 	var bucket string
+	var found bool
 
 	if h.server.persistentConfig {
-		bucket, _ = h.server.bucketNameFromDbName(h.ctx(), dbName)
+		bucket, found = h.server.bucketNameFromDbName(h.ctx(), dbName)
+		// the db config is not found in any of the buckets
+		if !found {
+			return base.HTTPErrorf(http.StatusNotFound, "no such database %q", dbName)
+		}
 		err := h.server.BootstrapContext.DeleteConfig(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbName)
 		// A not found error means another node removed the database from the registry before this node's config poller removed it.
 		if err != nil && !base.IsDocNotFoundError(err) {

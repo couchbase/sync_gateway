@@ -11,8 +11,10 @@ package rest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
+	"github.com/gorilla/mux"
 )
 
 func TestAutomaticConfigUpgrade(t *testing.T) {
@@ -1526,6 +1529,75 @@ func TestDeleteDbConfigAlreadyDeletedByPeer(t *testing.T) {
 
 	RequireStatus(t, node.SendAdminRequest(http.MethodDelete, "/"+dbName+"/", ""), http.StatusOK)
 	assert.Nil(t, node.ServerContext().GetDatabaseConfig(dbName))
+}
+
+// TestDeleteDbConfigUnloadedByConfigPollerDuringRequest deletes a database on a node after the request passed the
+// handler's database lookup, but a peer deleted the database and the config poller unloaded it before handleDeleteDB ran.
+func TestDeleteDbConfigUnloadedByConfigPollerDuringRequest(t *testing.T) {
+	ctx := base.TestCtx(t)
+	rtc := NewRestTesterCluster(t, &RestTesterClusterConfig{NumNodes: 2})
+	defer rtc.Close(ctx)
+
+	const dbName = "db"
+	createDbOnCluster(t, rtc, dbName)
+	node, peer := rtc.Node(0), rtc.Node(1)
+	sc := node.ServerContext()
+
+	RequireStatus(t, peer.SendAdminRequest(http.MethodDelete, "/"+dbName+"/", ""), http.StatusOK)
+	require.True(t, sc.RemoveDatabase(ctx, dbName, "simulating config poller"))
+
+	// The request path has no hook inside the race window, so call the handler method directly.
+	rq := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/"+dbName+"/", nil), map[string]string{"db": dbName})
+	h := newHandler(sc, adminPrivs, adminServer, httptest.NewRecorder(), rq, handlerOptions{runOffline: true, allowNilDBContext: true})
+	h.addDatabaseLogContext(dbName, nil)
+	h.rqCtx = base.UserLogCtx(h.ctx(), base.UserSyncGatewayAdmin, base.UserDomainSyncGatewayAdmin, nil)
+	err := h.handleDeleteDB()
+	require.Error(t, err)
+	status, msg := base.ErrorAsHTTPStatus(err)
+	assert.Equal(t, http.StatusNotFound, status, "unexpected error: %s", msg)
+	assert.Nil(t, sc.GetDatabaseConfig(dbName))
+}
+
+// getMetadataErrorBootstrapConnection fails every GetMetadataDocument call, to simulate a KV error.
+type getMetadataErrorBootstrapConnection struct {
+	base.BootstrapConnection
+}
+
+func (c *getMetadataErrorBootstrapConnection) GetMetadataDocument(context.Context, string, string, any) (uint64, error) {
+	return 0, errors.New("simulated KV error")
+}
+
+// TestBucketNameFromDbNameNotLoaded looks up the bucket of a database that is not loaded on this node.
+func TestBucketNameFromDbNameNotLoaded(t *testing.T) {
+	const warning = "Error finding bucket for database"
+	rt := NewRestTesterPersistentConfig(t)
+	defer rt.Close()
+	ctx := rt.Context()
+	sc := rt.ServerContext()
+	require.True(t, sc.RemoveDatabase(ctx, "db", "test"))
+
+	t.Run("config in bucket", func(t *testing.T) {
+		base.AssertLogNotContains(t, warning, func() {
+			bucket, found := sc.bucketNameFromDbName(ctx, "db")
+			assert.True(t, found)
+			assert.Equal(t, rt.Bucket().GetName(), bucket)
+		})
+	})
+	t.Run("config not in bucket", func(t *testing.T) {
+		base.AssertLogNotContains(t, warning, func() {
+			_, found := sc.bucketNameFromDbName(ctx, "nodb")
+			assert.False(t, found)
+		})
+	})
+	t.Run("KV error", func(t *testing.T) {
+		conn := sc.BootstrapContext.Connection
+		sc.BootstrapContext.Connection = &getMetadataErrorBootstrapConnection{BootstrapConnection: conn}
+		defer func() { sc.BootstrapContext.Connection = conn }()
+		base.AssertLogContains(t, warning, func() {
+			_, found := sc.bucketNameFromDbName(ctx, "db")
+			assert.False(t, found)
+		})
+	})
 }
 
 // TestDeleteDbConfigDocDeletedByPeerDuringDelete deletes a database on a node while a peer deletes the same database.
