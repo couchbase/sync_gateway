@@ -302,3 +302,54 @@ func TestDatabaseConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestRuntimeConfigReplications makes sure that both include_runtime config endpoints report a replication that was
+// created with the _replication API, with the password in its remote URL redacted.
+func TestRuntimeConfigReplications(t *testing.T) {
+	rt := NewRestTester(t, nil)
+	defer rt.Close()
+
+	replicationConfig := db.ReplicationConfig{
+		ID:                 "replication1",
+		Remote:             "http://user:secret@remote:4984/db",
+		Direction:          db.ActiveReplicatorTypePull,
+		InitialState:       db.ReplicationStateStopped,
+		CollectionsEnabled: !rt.GetDatabase().OnlyDefaultCollection(),
+	}
+	RequireStatus(t, rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_replication/replication1", MarshalConfig(t, replicationConfig)), http.StatusCreated)
+
+	tests := []struct {
+		name         string
+		path         string
+		replications func(t *testing.T, body []byte) map[string]*db.ReplicationConfig
+	}{
+		{
+			name: "database config",
+			path: "/{{.db}}/_config?include_runtime=true",
+			replications: func(t *testing.T, body []byte) map[string]*db.ReplicationConfig {
+				var dbConfig DbConfig
+				require.NoError(t, base.JSONUnmarshal(body, &dbConfig))
+				return dbConfig.Replications
+			},
+		},
+		{
+			name: "server config",
+			path: "/_config?include_runtime=true",
+			replications: func(t *testing.T, body []byte) map[string]*db.ReplicationConfig {
+				var serverCfg RunTimeServerConfigResponse
+				require.NoError(t, base.JSONUnmarshal(body, &serverCfg))
+				require.NotNil(t, serverCfg.Databases["db"])
+				return serverCfg.Databases["db"].Replications
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resp := rt.SendAdminRequest(http.MethodGet, test.path, "")
+			RequireStatus(t, resp, http.StatusOK)
+			replication := test.replications(t, resp.BodyBytes())["replication1"]
+			require.NotNil(t, replication)
+			assert.Equal(t, "http://user:"+base.RedactedStr+"@remote:4984/db", replication.Remote)
+		})
+	}
+}

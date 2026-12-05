@@ -617,11 +617,10 @@ func (h *handler) handleGetDbConfig() error {
 	if includeRuntime {
 
 		var err error
-		responseConfig, err = MergeDatabaseConfigWithDefaults(h.server.Config, h.server.GetDbConfig(h.db.Name))
+		responseConfig, err = runtimeDbConfig(h.server.Config, h.server.GetDbConfig(h.db.Name), h.db.DatabaseContext)
 		if err != nil {
 			return err
 		}
-		setRuntimeClientPartitionWindow(responseConfig, h.db.DatabaseContext)
 	}
 
 	// defensive check - there could've been an in-flight request to remove the database between entering the handler and getting the config above.
@@ -691,7 +690,12 @@ func (h *handler) handleGetConfig() error {
 				continue
 			}
 
-			dbConfig, err := MergeDatabaseConfigWithDefaults(h.server.Config, dbConfig)
+			database, err := h.server.GetDatabase(h.ctx(), dbName)
+			if err != nil {
+				return err
+			}
+
+			dbConfig, err = runtimeDbConfig(h.server.Config, dbConfig, database)
 			if err != nil {
 				return err
 			}
@@ -699,27 +703,6 @@ func (h *handler) handleGetConfig() error {
 			databaseMap[dbName], err = dbConfig.Redacted(h.ctx())
 			if err != nil {
 				return err
-			}
-		}
-
-		for dbName, dbConfig := range databaseMap {
-			database, err := h.server.GetDatabase(h.ctx(), dbName)
-			if err != nil {
-				return err
-			}
-			setRuntimeClientPartitionWindow(dbConfig, database)
-
-			if database.SGReplicateMgr != nil {
-				replications, err := database.SGReplicateMgr.GetReplications()
-				if err != nil {
-					return err
-				}
-
-				dbConfig.Replications = make(map[string]*db.ReplicationConfig, len(replications))
-
-				for replicationName, replicationConfig := range replications {
-					dbConfig.Replications[replicationName] = replicationConfig.ReplicationConfig.Redacted(h.ctx())
-				}
 			}
 		}
 
