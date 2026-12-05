@@ -1986,7 +1986,7 @@ func (sc *ServerContext) bucketNameFromDbName(ctx context.Context, dbName string
 	cfgDbName := &dbConfigNameOnly{}
 	callback := func(bucket string) (exit bool, err error) {
 		_, err = sc.BootstrapContext.GetConfigName(ctx, bucket, sc.Config.Bootstrap.ConfigGroupID, dbName, cfgDbName)
-		if err != nil && err != base.ErrNotFound {
+		if err != nil && !base.IsDocNotFoundError(err) {
 			return true, err
 		}
 		if dbName == cfgDbName.Name {
@@ -1997,6 +1997,9 @@ func (sc *ServerContext) bucketNameFromDbName(ctx context.Context, dbName string
 	}
 	err := sc.findBucketWithCallback(ctx, callback)
 	if err != nil {
+		if !base.IsDocNotFoundError(err) {
+			base.WarnfCtx(ctx, "Error finding bucket for database %s, treating it as not found: %v", base.MD(dbName), err)
+		}
 		return "", false
 	}
 	if bucketName == "" {

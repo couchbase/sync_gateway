@@ -95,6 +95,8 @@ delete:
             properties: {}
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    '404':
+      $ref: ../../components/responses.yaml#/Not-found
     '500':
       description: Cannot remove database from bucket
       content:
