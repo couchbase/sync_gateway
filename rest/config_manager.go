@@ -187,7 +187,6 @@ func (b *bootstrapContext) UpdateConfig(ctx context.Context, bucketName, groupID
 		// A retry after a concurrent registry write (e.g. a heartbeat) reuses the callback's result, because the callback
 		// can have side effects such as reloading the database. An unchanged cfgCas means the bucket config is unchanged.
 		if updatedConfig == nil || existingConfig.cfgCas != callbackCfgCas {
-			existingConfig.raiseClientPartitionWindowToMinimum(ctx)
 			var callbackErr error
 			updatedConfig, callbackErr = updateCallback(existingConfig)
 			if callbackErr != nil {

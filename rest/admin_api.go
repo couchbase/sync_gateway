@@ -70,7 +70,8 @@ func (h *handler) handleCreateDB() error {
 		}
 
 		validateReplications := true
-		if err := config.validate(h.ctx(), validateOIDC, validateReplications); err != nil {
+		validateClientPartitionWindow := true
+		if err := config.validate(h.ctx(), validateOIDC, validateReplications, validateClientPartitionWindow); err != nil {
 			return base.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
 
@@ -967,7 +968,9 @@ func (h *handler) handlePutDbConfig() (err error) {
 	validateOIDC := !h.getBoolQuery(paramDisableOIDCValidation)
 
 	validateReplications := true
-	err = dbConfig.validate(h.ctx(), validateOIDC, validateReplications)
+	// validateConfigUpdate checks client_partition_window_secs against the saved config.
+	validateClientPartitionWindow := false
+	err = dbConfig.validate(h.ctx(), validateOIDC, validateReplications, validateClientPartitionWindow)
 	if err != nil {
 		return base.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
@@ -1444,7 +1447,8 @@ func (h *handler) handlePutCollectionConfigSync() error {
 		}
 
 		validateReplications := false
-		if err := bucketDbConfig.validate(h.ctx(), !h.getBoolQuery(paramDisableOIDCValidation), validateReplications); err != nil {
+		validateClientPartitionWindow := false
+		if err := bucketDbConfig.validate(h.ctx(), !h.getBoolQuery(paramDisableOIDCValidation), validateReplications, validateClientPartitionWindow); err != nil {
 			return nil, base.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
 
@@ -1594,7 +1598,8 @@ func (h *handler) handlePutCollectionConfigImportFilter() error {
 		}
 
 		validateReplications := false
-		if err := bucketDbConfig.validate(h.ctx(), !h.getBoolQuery(paramDisableOIDCValidation), validateReplications); err != nil {
+		validateClientPartitionWindow := false
+		if err := bucketDbConfig.validate(h.ctx(), !h.getBoolQuery(paramDisableOIDCValidation), validateReplications, validateClientPartitionWindow); err != nil {
 			return nil, base.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
 

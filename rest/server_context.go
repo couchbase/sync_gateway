@@ -1551,14 +1551,9 @@ func dbcOptionsFromConfig(ctx context.Context, sc *ServerContext, config *DbConf
 
 	var clientPartitionWindow *time.Duration
 	if config.ClientPartitionWindowSecs != nil {
-		window := time.Duration(*config.ClientPartitionWindowSecs) * time.Second
-		// Database configs are not validated when they are loaded from the bucket, so a config saved by an earlier
-		// version can hold a value below the minimum.
-		if window < base.MinClientPartitionWindow {
-			base.WarnfCtx(ctx, "client_partition_window_secs of %d is below the minimum of %d - using the minimum",
-				*config.ClientPartitionWindowSecs, minClientPartitionWindowSecs)
-			window = base.MinClientPartitionWindow
-		}
+		// Database configs are not validated when they are loaded from the bucket. The range check comes before the
+		// conversion to a time.Duration, because a large value overflows it.
+		window := time.Duration(clientPartitionWindowSecsInRange(ctx, *config.ClientPartitionWindowSecs)) * time.Second
 		clientPartitionWindow = &window
 	}
 

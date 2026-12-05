@@ -9,6 +9,7 @@
 package rest
 
 import (
+	"math"
 	"net/http"
 	"strconv"
 	"testing"
@@ -111,36 +112,69 @@ func TestClientPartitionWindowBelowMinimum(t *testing.T) {
 	}
 }
 
-// TestClientPartitionWindowValidation makes sure that the REST API rejects a client_partition_window_secs below the
-// minimum when a database is created or its config is updated.
+// TestClientPartitionWindowAboveMaximum makes sure that a database whose config holds a client_partition_window_secs
+// above the maximum runs with MaxClientPartitionWindow, also when the value overflows a time.Duration.
+func TestClientPartitionWindowAboveMaximum(t *testing.T) {
+	for _, windowSecs := range []int{maxClientPartitionWindowSecs + 1, math.MaxInt} {
+		t.Run(strconv.Itoa(windowSecs), func(t *testing.T) {
+			// RestTester does not validate the database config, which matches loading a saved config from the bucket.
+			rt := NewRestTester(t, &RestTesterConfig{
+				DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{ClientPartitionWindowSecs: new(windowSecs)}},
+			})
+			defer rt.Close()
+			require.Equal(t, base.MaxClientPartitionWindow, rt.GetDatabase().ClientPartitionWindow())
+		})
+	}
+}
+
+// TestClientPartitionWindowValidation makes sure that the REST API rejects a client_partition_window_secs outside of the
+// valid range when a database is created or its config is updated.
 func TestClientPartitionWindowValidation(t *testing.T) {
 	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
 	defer rt.Close()
 
-	minSecs := int(base.MinClientPartitionWindow / time.Second)
+	outOfRange := []int{minClientPartitionWindowSecs - 1, maxClientPartitionWindowSecs + 1}
 	dbConfig := rt.NewDbConfig()
-	dbConfig.ClientPartitionWindowSecs = new(minSecs - 1)
-	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusBadRequest)
+	for _, windowSecs := range outOfRange {
+		dbConfig.ClientPartitionWindowSecs = new(windowSecs)
+		RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusBadRequest)
+	}
 
-	dbConfig.ClientPartitionWindowSecs = new(minSecs)
+	dbConfig.ClientPartitionWindowSecs = new(minClientPartitionWindowSecs)
 	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
 
-	RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(minSecs - 1)}), http.StatusBadRequest)
+	for _, windowSecs := range outOfRange {
+		RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(windowSecs)}), http.StatusBadRequest)
+	}
+	RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(maxClientPartitionWindowSecs)}), http.StatusCreated)
 	RequireStatus(t, rt.ReplaceDbConfig("db", dbConfig), http.StatusCreated)
 }
 
-// TestSavedClientPartitionWindowBelowMinimum makes sure that a database whose saved config holds a
-// client_partition_window_secs below the minimum, such as a config saved by an earlier version, can still be updated.
-// The update raises the saved window to the minimum, but an explicit value below the minimum is still rejected.
-func TestSavedClientPartitionWindowBelowMinimum(t *testing.T) {
+// savedClientPartitionWindow is a client_partition_window_secs outside of the valid range, which a config saved by an
+// earlier version can hold, and the window that Sync Gateway uses for it.
+type savedClientPartitionWindow struct {
+	name   string
+	secs   int
+	window time.Duration
+}
+
+var savedClientPartitionWindows = []savedClientPartitionWindow{
+	{name: "below minimum", secs: 60, window: base.MinClientPartitionWindow},
+	{name: "above maximum", secs: math.MaxInt, window: base.MaxClientPartitionWindow},
+}
+
+// TestSavedClientPartitionWindowOutOfRange makes sure that a database whose saved config holds a
+// client_partition_window_secs outside of the valid range can still be updated, and that the update keeps the saved
+// value. An update that changes the window to a value outside of the range is still rejected.
+func TestSavedClientPartitionWindowOutOfRange(t *testing.T) {
 	tests := []struct {
 		name         string
 		startOffline bool
-		update       func(t *testing.T, rt *RestTester)
+		update       func(t *testing.T, rt *RestTester, savedSecs int)
 	}{
 		{
 			name: "offline",
-			update: func(t *testing.T, rt *RestTester) {
+			update: func(t *testing.T, rt *RestTester, _ int) {
 				RequireStatus(t, rt.SendAdminRequest(http.MethodPost, "/{{.db}}/_offline", ""), http.StatusOK)
 				require.Equal(t, "Offline", rt.GetDBState())
 			},
@@ -148,105 +182,119 @@ func TestSavedClientPartitionWindowBelowMinimum(t *testing.T) {
 		{
 			name:         "online",
 			startOffline: true,
-			update: func(t *testing.T, rt *RestTester) {
+			update: func(t *testing.T, rt *RestTester, _ int) {
 				RequireStatus(t, rt.SendAdminRequest(http.MethodPost, "/{{.db}}/_online", ""), http.StatusOK)
 				rt.WaitForDBOnline()
 			},
 		},
 		{
 			name: "config update",
-			update: func(t *testing.T, rt *RestTester) {
-				RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(60)}), http.StatusBadRequest)
+			update: func(t *testing.T, rt *RestTester, _ int) {
+				RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{ClientPartitionWindowSecs: new(minClientPartitionWindowSecs - 1)}), http.StatusBadRequest)
 				RequireStatus(t, rt.UpsertDbConfig("db", DbConfig{RevsLimit: new(uint32(1000))}), http.StatusCreated)
 			},
 		},
 		{
+			name: "config replace with the saved window",
+			update: func(t *testing.T, rt *RestTester, savedSecs int) {
+				dbConfig := rt.NewDbConfig()
+				dbConfig.ClientPartitionWindowSecs = new(savedSecs)
+				RequireStatus(t, rt.ReplaceDbConfig("db", dbConfig), http.StatusCreated)
+			},
+		},
+		{
 			name: "sync function update",
-			update: func(t *testing.T, rt *RestTester) {
+			update: func(t *testing.T, rt *RestTester, _ int) {
 				RequireStatus(t, rt.SendAdminRequest(http.MethodPut, "/{{.keyspace}}/_config/sync", `function(doc) {channel(doc.channels);}`), http.StatusOK)
 			},
 		},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+	for _, savedWindow := range savedClientPartitionWindows {
+		t.Run(savedWindow.name, func(t *testing.T) {
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+					defer rt.Close()
+					RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
+					if test.startOffline {
+						rt.TakeDbOffline()
+					}
+
+					saveClientPartitionWindow(t, rt, savedWindow)
+
+					test.update(t, rt, savedWindow.secs)
+
+					sc := rt.ServerContext()
+					var savedConfig DatabaseConfig
+					_, err := sc.BootstrapContext.GetConfig(rt.Context(), rt.Bucket().GetName(), sc.Config.Bootstrap.ConfigGroupID, "db", &savedConfig)
+					require.NoError(t, err)
+					require.NotNil(t, savedConfig.ClientPartitionWindowSecs)
+					assert.Equal(t, savedWindow.secs, *savedConfig.ClientPartitionWindowSecs)
+					assert.Equal(t, savedWindow.window, rt.GetDatabase().ClientPartitionWindow())
+				})
+			}
+		})
+	}
+}
+
+// TestSavedClientPartitionWindowOutOfRangeConfigResponse makes sure that, for a database whose saved config holds a
+// client_partition_window_secs outside of the valid range, the database config reports the saved value, and the runtime
+// config reports the window that the database uses.
+func TestSavedClientPartitionWindowOutOfRangeConfigResponse(t *testing.T) {
+	for _, savedWindow := range savedClientPartitionWindows {
+		t.Run(savedWindow.name, func(t *testing.T) {
 			rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
 			defer rt.Close()
 			RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
-			if test.startOffline {
-				rt.TakeDbOffline()
+			saveClientPartitionWindow(t, rt, savedWindow)
+
+			runtimeSecs := int(savedWindow.window / time.Second)
+			tests := []struct {
+				name     string
+				path     string
+				expected int
+				window   func(t *testing.T, body []byte) *int
+			}{
+				{name: "database config", path: "/{{.db}}/_config", expected: savedWindow.secs},
+				{name: "database config with include_runtime", path: "/{{.db}}/_config?include_runtime=true", expected: runtimeSecs},
+				{
+					name:     "server config with include_runtime",
+					path:     "/_config?include_runtime=true",
+					expected: runtimeSecs,
+					window: func(t *testing.T, body []byte) *int {
+						var serverCfg RunTimeServerConfigResponse
+						require.NoError(t, base.JSONUnmarshal(body, &serverCfg))
+						require.NotNil(t, serverCfg.Databases["db"])
+						return serverCfg.Databases["db"].ClientPartitionWindowSecs
+					},
+				},
 			}
-
-			saveClientPartitionWindowBelowMinimum(t, rt)
-
-			test.update(t, rt)
-
-			sc := rt.ServerContext()
-			var saved DatabaseConfig
-			_, err := sc.BootstrapContext.GetConfig(rt.Context(), rt.Bucket().GetName(), sc.Config.Bootstrap.ConfigGroupID, "db", &saved)
-			require.NoError(t, err)
-			require.NotNil(t, saved.ClientPartitionWindowSecs)
-			assert.Equal(t, minClientPartitionWindowSecs, *saved.ClientPartitionWindowSecs)
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					resp := rt.SendAdminRequest(http.MethodGet, test.path, "")
+					RequireStatus(t, resp, http.StatusOK)
+					var window *int
+					if test.window != nil {
+						window = test.window(t, resp.BodyBytes())
+					} else {
+						var cfg DbConfig
+						require.NoError(t, base.JSONUnmarshal(resp.BodyBytes(), &cfg))
+						window = cfg.ClientPartitionWindowSecs
+					}
+					require.NotNil(t, window)
+					assert.Equal(t, test.expected, *window)
+				})
+			}
 		})
 	}
 }
 
-// TestSavedClientPartitionWindowBelowMinimumConfigResponse makes sure that, for a database whose saved config holds a
-// client_partition_window_secs below the minimum, the database config reports the saved value, and the runtime config
-// reports the minimum, which is the window that the database uses.
-func TestSavedClientPartitionWindowBelowMinimumConfigResponse(t *testing.T) {
-	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
-	defer rt.Close()
-	RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
-	saveClientPartitionWindowBelowMinimum(t, rt)
-
-	tests := []struct {
-		name     string
-		path     string
-		expected int
-		window   func(t *testing.T, body []byte) *int
-	}{
-		{name: "database config", path: "/{{.db}}/_config", expected: savedClientPartitionWindowSecs},
-		{name: "database config with include_runtime", path: "/{{.db}}/_config?include_runtime=true", expected: minClientPartitionWindowSecs},
-		{
-			name:     "server config with include_runtime",
-			path:     "/_config?include_runtime=true",
-			expected: minClientPartitionWindowSecs,
-			window: func(t *testing.T, body []byte) *int {
-				var serverCfg RunTimeServerConfigResponse
-				require.NoError(t, base.JSONUnmarshal(body, &serverCfg))
-				require.NotNil(t, serverCfg.Databases["db"])
-				return serverCfg.Databases["db"].ClientPartitionWindowSecs
-			},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			resp := rt.SendAdminRequest(http.MethodGet, test.path, "")
-			RequireStatus(t, resp, http.StatusOK)
-			var window *int
-			if test.window != nil {
-				window = test.window(t, resp.BodyBytes())
-			} else {
-				var cfg DbConfig
-				require.NoError(t, base.JSONUnmarshal(resp.BodyBytes(), &cfg))
-				window = cfg.ClientPartitionWindowSecs
-			}
-			require.NotNil(t, window)
-			assert.Equal(t, test.expected, *window)
-		})
-	}
-}
-
-// savedClientPartitionWindowSecs is the client_partition_window_secs below the minimum that
-// saveClientPartitionWindowBelowMinimum saves.
-const savedClientPartitionWindowSecs = 60
-
-// saveClientPartitionWindowBelowMinimum writes a client_partition_window_secs below the minimum to the saved config of
-// the database without validation, then reloads the database from it, as a node does after an upgrade.
-func saveClientPartitionWindowBelowMinimum(t *testing.T, rt *RestTester) {
+// saveClientPartitionWindow writes the client_partition_window_secs of savedWindow to the saved config of the database
+// without validation, then reloads the database from it, as a node does after an upgrade.
+func saveClientPartitionWindow(t *testing.T, rt *RestTester, savedWindow savedClientPartitionWindow) {
 	updatePersistedConfig(t, rt, "db", func(config *DatabaseConfig) {
-		config.ClientPartitionWindowSecs = new(savedClientPartitionWindowSecs)
+		config.ClientPartitionWindowSecs = new(savedWindow.secs)
 	})
 	rt.ServerContext().ForceDbConfigsReload(t, rt.Context())
-	require.Equal(t, base.MinClientPartitionWindow, rt.GetDatabase().ClientPartitionWindow())
+	require.Equal(t, savedWindow.window, rt.GetDatabase().ClientPartitionWindow())
 }

@@ -104,6 +104,9 @@ const (
 	// MinClientPartitionWindow is the smallest client_partition_window_secs that Sync Gateway accepts.
 	MinClientPartitionWindow = time.Hour
 
+	// MaxClientPartitionWindow is the largest client_partition_window_secs that Sync Gateway accepts.
+	MaxClientPartitionWindow = 365 * 24 * time.Hour
+
 	// Number of kv connections (pipelines) per Couchbase Server node
 	DefaultGocbKvPoolSize = 2
 

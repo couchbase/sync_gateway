@@ -291,7 +291,8 @@ func TestDatabaseConfigValidation(t *testing.T) {
 			ctx := base.TestCtx(t)
 			validateOIDC := false
 			validateReplications := true
-			err := tc.dbConfig.validate(ctx, validateOIDC, validateReplications)
+			validateClientPartitionWindow := true
+			err := tc.dbConfig.validate(ctx, validateOIDC, validateReplications, validateClientPartitionWindow)
 			if tc.expectedError != "" {
 				require.ErrorContains(t, err, tc.expectedError)
 				return

@@ -153,16 +153,30 @@ func TestConfigValidation(t *testing.T) {
 		{
 			name:   "Client partition window zero",
 			config: `{"databases": {"db":{"client_partition_window_secs": 0}}}`,
-			err:    "minimum value for client_partition_window_secs is: 3600",
+			err:    "valid range for client_partition_window_secs is: 3600-31536000",
 		},
 		{
 			name:   "Client partition window below minimum",
 			config: `{"databases": {"db":{"client_partition_window_secs": 3599}}}`,
-			err:    "minimum value for client_partition_window_secs is: 3600",
+			err:    "valid range for client_partition_window_secs is: 3600-31536000",
 		},
 		{
 			name:   "Client partition window minimum",
 			config: `{"databases": {"db":{"client_partition_window_secs": 3600}}}`,
+		},
+		{
+			name:   "Client partition window maximum",
+			config: `{"databases": {"db":{"client_partition_window_secs": 31536000}}}`,
+		},
+		{
+			name:   "Client partition window above maximum",
+			config: `{"databases": {"db":{"client_partition_window_secs": 31536001}}}`,
+			err:    "valid range for client_partition_window_secs is: 3600-31536000",
+		},
+		{
+			name:   "Client partition window overflows a duration",
+			config: `{"databases": {"db":{"client_partition_window_secs": 9999999999}}}`,
+			err:    "valid range for client_partition_window_secs is: 3600-31536000",
 		},
 	}
 
@@ -181,6 +195,36 @@ func TestConfigValidation(t *testing.T) {
 				assert.EqualError(t, multiError.Errors[0], test.err)
 			} else {
 				assert.Nil(t, errorMessages)
+			}
+		})
+	}
+}
+
+// TestValidateConfigUpdateClientPartitionWindow makes sure that an update is rejected when it sets a
+// client_partition_window_secs outside of the valid range, but not when it keeps a saved value outside of the range.
+func TestValidateConfigUpdateClientPartitionWindow(t *testing.T) {
+	tests := []struct {
+		name      string
+		oldSecs   *int
+		newSecs   *int
+		expectErr bool
+	}{
+		{name: "unchanged below minimum", oldSecs: new(60), newSecs: new(60)},
+		{name: "unchanged above maximum", oldSecs: new(maxClientPartitionWindowSecs + 1), newSecs: new(maxClientPartitionWindowSecs + 1)},
+		{name: "changed to below minimum", oldSecs: new(60), newSecs: new(59), expectErr: true},
+		{name: "set below minimum", newSecs: new(60), expectErr: true},
+		{name: "changed into range", oldSecs: new(60), newSecs: new(minClientPartitionWindowSecs)},
+		{name: "removed", oldSecs: new(60)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			old := DbConfig{Name: "db", ClientPartitionWindowSecs: test.oldSecs}
+			updated := DbConfig{Name: "db", ClientPartitionWindowSecs: test.newSecs}
+			err := updated.validateConfigUpdate(base.TestCtx(t), old, false)
+			if test.expectErr {
+				require.ErrorContains(t, err, "valid range for client_partition_window_secs is: 3600-31536000")
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}
@@ -666,7 +710,8 @@ func TestConfigValidationJWTAndOIDC(t *testing.T) {
 			}
 
 			validateReplications := true
-			err = dbConfig.validate(base.TestCtx(t), tc.validateOIDC, validateReplications)
+			validateClientPartitionWindow := true
+			err = dbConfig.validate(base.TestCtx(t), tc.validateOIDC, validateReplications, validateClientPartitionWindow)
 			switch {
 			case tc.expectedError == "":
 				require.NoError(t, err, "failed to validate valid startupConfig")
@@ -2610,7 +2655,8 @@ func TestInvalidJavascriptFunctions(t *testing.T) {
 			}
 
 			validateReplications := true
-			err := dbConfig.validate(base.TestCtx(t), false, validateReplications)
+			validateClientPartitionWindow := true
+			err := dbConfig.validate(base.TestCtx(t), false, validateReplications, validateClientPartitionWindow)
 
 			if testCase.ExpectErrorCount == 0 {
 				assert.NoError(t, err)
@@ -3060,7 +3106,8 @@ func TestCollectionsValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			validateOIDCConfig := false
 			validateReplications := true
-			err := test.dbConfig.validate(base.TestCtx(t), validateOIDCConfig, validateReplications)
+			validateClientPartitionWindow := true
+			err := test.dbConfig.validate(base.TestCtx(t), validateOIDCConfig, validateReplications, validateClientPartitionWindow)
 			if test.expectedError != nil {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), *test.expectedError)
@@ -3683,7 +3730,8 @@ func TestConfigUserXattrKeyValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			validateOIDCConfig := false
 			validateReplications := true
-			err := test.dbConfig.validate(base.TestCtx(t), validateOIDCConfig, validateReplications)
+			validateClientPartitionWindow := true
+			err := test.dbConfig.validate(base.TestCtx(t), validateOIDCConfig, validateReplications, validateClientPartitionWindow)
 			if test.expectedError != nil {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), *test.expectedError)
@@ -3743,7 +3791,8 @@ func TestValidateUnsupportedSameSiteCookies(t *testing.T) {
 
 			validateReplications := false
 			validateOIDC := false
-			err := dbConfig.validate(ctx, validateOIDC, validateReplications)
+			validateClientPartitionWindow := true
+			err := dbConfig.validate(ctx, validateOIDC, validateReplications, validateClientPartitionWindow)
 			if test.error != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), test.error)

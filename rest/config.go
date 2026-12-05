@@ -78,8 +78,10 @@ const (
 	// DefaultEnableChannelHistoryCompaction is the default for DbConfig.EnableChannelHistoryCompaction
 	DefaultEnableChannelHistoryCompaction = false
 
-	// minClientPartitionWindowSecs is base.MinClientPartitionWindow in the unit of client_partition_window_secs.
+	// minClientPartitionWindowSecs and maxClientPartitionWindowSecs are base.MinClientPartitionWindow and
+	// base.MaxClientPartitionWindow in the unit of client_partition_window_secs.
 	minClientPartitionWindowSecs = int(base.MinClientPartitionWindow / time.Second)
+	maxClientPartitionWindowSecs = int(base.MaxClientPartitionWindow / time.Second)
 
 	tapFeedType = "tap"
 )
@@ -716,7 +718,10 @@ func (dbConfig *DbConfig) validatePersistentDbConfig() (errorMessages error) {
 // validateConfigUpdate combines the results of validate and validateChanges.
 func (dbConfig *DbConfig) validateConfigUpdate(ctx context.Context, old DbConfig, validateOIDCConfig bool) error {
 	validateReplications := false
-	err := dbConfig.validate(ctx, validateOIDCConfig, validateReplications)
+	// A config saved by an earlier version can hold a client_partition_window_secs outside of the valid range, so the
+	// range is only enforced when the update changes the value.
+	validateClientPartitionWindow := clientPartitionWindowChanged(old.ClientPartitionWindowSecs, dbConfig.ClientPartitionWindowSecs)
+	err := dbConfig.validate(ctx, validateOIDCConfig, validateReplications, validateClientPartitionWindow)
 	var multiErr *base.MultiError
 	if !errors.As(err, &multiErr) {
 		multiErr = multiErr.Append(err)
@@ -758,21 +763,35 @@ func (dbConfig *DbConfig) validateChanges(ctx context.Context, old DbConfig) err
 	return multiError.ErrorOrNil()
 }
 
-// raiseClientPartitionWindowToMinimum raises a client_partition_window_secs below the minimum to the minimum. A config
-// saved by an earlier version can hold such a value, and it would otherwise fail validation on every update.
-func (dbConfig *DbConfig) raiseClientPartitionWindowToMinimum(ctx context.Context) {
-	if val := dbConfig.ClientPartitionWindowSecs; val != nil && *val < minClientPartitionWindowSecs {
-		base.WarnfCtx(ctx, "client_partition_window_secs of %d is below the minimum of %d - using the minimum", *val, minClientPartitionWindowSecs)
-		dbConfig.ClientPartitionWindowSecs = new(minClientPartitionWindowSecs)
+// clientPartitionWindowSecsInRange returns secs moved into the accepted range of client_partition_window_secs. A config
+// saved by an earlier version can hold a value outside of the range.
+func clientPartitionWindowSecsInRange(ctx context.Context, secs int) int {
+	if secs < minClientPartitionWindowSecs {
+		base.WarnfCtx(ctx, "client_partition_window_secs of %d is below the minimum of %d - using the minimum", secs, minClientPartitionWindowSecs)
+		return minClientPartitionWindowSecs
 	}
+	if secs > maxClientPartitionWindowSecs {
+		base.WarnfCtx(ctx, "client_partition_window_secs of %d is above the maximum of %d - using the maximum", secs, maxClientPartitionWindowSecs)
+		return maxClientPartitionWindowSecs
+	}
+	return secs
+}
+
+// clientPartitionWindowChanged returns true if an update from oldSecs to newSecs changes client_partition_window_secs.
+func clientPartitionWindowChanged(oldSecs, newSecs *int) bool {
+	if oldSecs == nil || newSecs == nil {
+		return oldSecs != newSecs
+	}
+	return *oldSecs != *newSecs
 }
 
 // validate checks the DbConfig for any invalid or unsupported values and return a http error. If validateReplications is true, return an error if any replications are not valid. Otherwise issue a warning.
-func (dbConfig *DbConfig) validate(ctx context.Context, validateOIDCConfig, validateReplications bool) error {
-	return dbConfig.validateVersion(ctx, base.IsEnterpriseEdition(), validateOIDCConfig, validateReplications)
+// If validateClientPartitionWindow is false, a client_partition_window_secs outside of the valid range is allowed.
+func (dbConfig *DbConfig) validate(ctx context.Context, validateOIDCConfig, validateReplications, validateClientPartitionWindow bool) error {
+	return dbConfig.validateVersion(ctx, base.IsEnterpriseEdition(), validateOIDCConfig, validateReplications, validateClientPartitionWindow)
 }
 
-func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEdition, validateOIDCConfig, validateReplications bool) error {
+func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEdition, validateOIDCConfig, validateReplications, validateClientPartitionWindow bool) error {
 
 	var multiError *base.MultiError
 	// Make sure a non-zero compact_interval_days config is within the valid range
@@ -782,8 +801,10 @@ func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEditi
 			fmt.Sprintf("%g-%g", db.CompactIntervalMinDays, db.CompactIntervalMaxDays)))
 	}
 
-	if val := dbConfig.ClientPartitionWindowSecs; val != nil && *val < minClientPartitionWindowSecs {
-		multiError = multiError.Append(fmt.Errorf(minValueErrorMsg, "client_partition_window_secs", minClientPartitionWindowSecs))
+	if val := dbConfig.ClientPartitionWindowSecs; validateClientPartitionWindow && val != nil &&
+		(*val < minClientPartitionWindowSecs || *val > maxClientPartitionWindowSecs) {
+		multiError = multiError.Append(fmt.Errorf(rangeValueErrorMsg, "client_partition_window_secs",
+			fmt.Sprintf("%d-%d", minClientPartitionWindowSecs, maxClientPartitionWindowSecs)))
 	}
 
 	// System-scoped metadata relies on N1QL principal queries against _system._mobile and is not
