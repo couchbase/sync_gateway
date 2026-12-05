@@ -129,11 +129,30 @@ func MergeDatabaseConfigWithDefaults(sc *StartupConfig, dbConfig *DbConfig) (*Db
 	return defaultDbConfig, nil
 }
 
-// setRuntimeClientPartitionWindow sets the window that the database uses when the config does not set one.
-func setRuntimeClientPartitionWindow(config *DbConfig, database *db.DatabaseContext) {
-	if config.ClientPartitionWindowSecs == nil {
-		config.ClientPartitionWindowSecs = new(int(database.ClientPartitionWindow().Seconds()))
+// runtimeDbConfig returns dbConfig as the database runs it, for the include_runtime config endpoints. It fills in
+// default values, the client partition window that the database uses, and the replications that the database runs.
+// The result is not redacted.
+func runtimeDbConfig(sc *StartupConfig, dbConfig *DbConfig, database *db.DatabaseContext) (*DbConfig, error) {
+	runtimeConfig, err := MergeDatabaseConfigWithDefaults(sc, dbConfig)
+	if err != nil {
+		return nil, err
 	}
+
+	// The window differs from the config when the config does not set one, or sets one outside of the valid range.
+	runtimeConfig.ClientPartitionWindowSecs = new(int(database.ClientPartitionWindow().Seconds()))
+
+	if database.SGReplicateMgr != nil {
+		replications, err := database.SGReplicateMgr.GetReplications()
+		if err != nil {
+			return nil, err
+		}
+		runtimeConfig.Replications = make(map[string]*db.ReplicationConfig, len(replications))
+		for replicationName, replication := range replications {
+			runtimeConfig.Replications[replicationName] = &replication.ReplicationConfig
+		}
+	}
+
+	return runtimeConfig, nil
 }
 
 // DefaultDbConfig provides a DbConfig with all the default values populated. Used with MergeDatabaseConfigWithDefaults
