@@ -19,7 +19,7 @@ integration.xml
 integration_*.xml
 rosmar-ee.xml
 rosmar-ce.xml
-cbcollect*.zip
+cbcollect*/
 sync_gateway
 *.pb.gz
 __pycache__

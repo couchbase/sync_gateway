@@ -224,7 +224,7 @@ To use pre-release versions, find the number on https://github.com/orgs/cb-vanil
             // Empty archives/results are tolerated so that a failure before the tests produce any output
             // (checkout, curl, docker login/pull, Couchbase Server startup) doesn't throw here, skip the
             // rest of this block, and mask the real cause.
-            archiveArtifacts artifacts: 'verbose*.out,cbcollect_*.zip', allowEmptyArchive: true, fingerprint: false
+            archiveArtifacts artifacts: 'verbose*.out,cbcollect*/*.zip', allowEmptyArchive: true, fingerprint: false
             junit testResults: 'verbose*.xml', allowEmptyResults: true, checksName: 'sgw-jenkins-integration-test-junit'
             // Gives the coverage report a baseline to diff against. Must come before recordCoverage, as
             // in the top-level Jenkinsfile.
