@@ -16,6 +16,6 @@ Describe your PR here...
 
 <!--
 Automated review runs on every non-draft PR raised from this repo (forks are not reviewed automatically).
-  - Re-run it, or ask a follow-up, by commenting `@droid <question>`
+  - Re-run it, or ask a follow-up, by commenting `/droid <question>`
   - Suppress it with the `droid-skip` label, or `WIP`/`DO NOT MERGE` in the title
 -->

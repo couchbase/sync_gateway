@@ -15,7 +15,7 @@ on:
     types: [opened, ready_for_review, reopened]
 
 concurrency:
-  # factory-droid[bot] dispatches get a unique per-run suffix so the bot's own status comments cannot cancel an in-flight @droid run.
+  # factory-droid[bot] dispatches get a unique per-run suffix so the bot's own status comments cannot cancel an in-flight /droid run.
   group: >-
     ${{ github.workflow }}-${{
     github.event.pull_request.number ||
