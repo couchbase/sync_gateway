@@ -649,7 +649,7 @@ func runIntegrationTestsParallel(sigCtx context.Context, edition Edition, flags 
 
 			// Collect server diagnostics before the cluster is deallocated.
 			if cbcollectAlways || needsCbcollect(results[i]) {
-				if err := collectLogs(p.shortName(), clusterID, "cbcollect_"+p.fileName()+".zip"); err != nil {
+				if err := collectLogs(p.shortName(), clusterID, "cbcollect_"+p.fileName()); err != nil {
 					nonFatal.add(fmt.Errorf("cbcollect for %s: %w", p, err))
 				}
 			}

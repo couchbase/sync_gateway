@@ -168,9 +168,10 @@ set +x # Stop outputting all executed shell commands
 
 # Collect CBS logs if server error occurred
 if [ "${SG_CBCOLLECT_ALWAYS:-}" == "true" ] || grep -a -q "server logs for details\|Timed out after 1m0s waiting for a bucket to become available" "${INT_LOG_FILE_NAME}.out"; then
-    # $(pwd) is evaluated before 'go -C' takes effect, so the zip lands in the workspace root
-    # rather than beside the tools module.
-    go -C integration-test/tools tool cbdinocluster collect-logs "${CBS_CLUSTER_ID}" "$(pwd)/cbcollect.zip"
+    # cbdinocluster writes one zip per node into an existing directory. $(pwd) is evaluated
+    # before 'go -C' takes effect, so the directory is in the workspace root.
+    mkdir -p cbcollect
+    go -C integration-test/tools tool cbdinocluster collect-logs "${CBS_CLUSTER_ID}" "$(pwd)/cbcollect"
 fi
 
 # If rosmar tests were run, then prepend classname with integration to tell them apart

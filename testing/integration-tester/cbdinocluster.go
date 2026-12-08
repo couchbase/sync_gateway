@@ -163,13 +163,17 @@ func deallocateCluster(label, clusterID string) {
 	}
 }
 
-// collectLogs writes a cbcollect_info zip for every node in clusterID to zipFile on the host.
-func collectLogs(label, clusterID, zipFile string) error {
-	absZip, err := filepath.Abs(zipFile)
+// collectLogs writes a cbcollect_info zip for every node in clusterID into dir on the host.
+// cbdinocluster treats its destination as an existing directory, so dir is created first.
+func collectLogs(label, clusterID, dir string) error {
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return fmt.Errorf("resolve %q: %w", zipFile, err)
+		return fmt.Errorf("resolve %q: %w", dir, err)
 	}
-	return runLabeledCommand(labelPrefix(label)+"cbcollect: ", "go", cbdinoArgs("collect-logs", clusterID, absZip)...)
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return fmt.Errorf("create %q: %w", absDir, err)
+	}
+	return runLabeledCommand(labelPrefix(label)+"cbcollect: ", "go", cbdinoArgs("collect-logs", clusterID, absDir)...)
 }
 
 // kvDockerName returns the Docker container name for the first KV node in clusterID.
