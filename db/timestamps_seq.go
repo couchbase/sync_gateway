@@ -175,7 +175,6 @@ func NewTimestampsManager(opts TimestampsMgrOpts) *TimestampsManager {
 	return tm
 }
 
-
 // purgeTimestamp returns the start of the purge interval that ends at now, in epoch seconds. trim and GetPurgeSequence
 // both use it, so that the entry that trim keeps is the entry that gives the purge sequence.
 func (tm *TimestampsManager) purgeTimestamp(now int64) int64 {
