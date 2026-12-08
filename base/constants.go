@@ -101,6 +101,12 @@ const (
 	// the bucket, so it is also the client partition window when client_partition_window_secs is not set.
 	DefaultClientPartitionWindow = time.Hour * 24 * 30
 
+	// MinClientPartitionWindow is the smallest client_partition_window_secs that Sync Gateway accepts.
+	MinClientPartitionWindow = time.Hour
+
+	// MaxClientPartitionWindow is the largest client_partition_window_secs that Sync Gateway accepts.
+	MaxClientPartitionWindow = 365 * 24 * time.Hour
+
 	// Number of kv connections (pipelines) per Couchbase Server node
 	DefaultGocbKvPoolSize = 2
 

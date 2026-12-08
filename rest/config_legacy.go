@@ -418,7 +418,8 @@ func SetupAndValidateDatabases(ctx context.Context, databases DbConfigMap) error
 		}
 		validateOIDC := false
 		validateReplications := false
-		if err := dbConfig.validate(ctx, validateOIDC, validateReplications); err != nil {
+		validateClientPartitionWindow := true
+		if err := dbConfig.validate(ctx, validateOIDC, validateReplications, validateClientPartitionWindow); err != nil {
 			return err
 		}
 	}

@@ -56,13 +56,15 @@ func (h *handler) mutateDbConfig(mutator func(*DbConfig) error) error {
 			return nil, base.HTTPErrorf(http.StatusPreconditionFailed, "Provided If-Match header does not match current config version")
 		}
 
+		oldClientPartitionWindow := bucketDbConfig.ClientPartitionWindowSecs
 		// Now call the mutator function:
 		if err := mutator(&bucketDbConfig.DbConfig); err != nil {
 			return nil, err
 		}
 
 		validateReplications := false
-		if err := bucketDbConfig.validate(h.ctx(), validateOIDC, validateReplications); err != nil {
+		validateClientPartitionWindow := clientPartitionWindowChanged(oldClientPartitionWindow, bucketDbConfig.ClientPartitionWindowSecs)
+		if err := bucketDbConfig.validate(h.ctx(), validateOIDC, validateReplications, validateClientPartitionWindow); err != nil {
 			return nil, base.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
 

@@ -1551,7 +1551,10 @@ func dbcOptionsFromConfig(ctx context.Context, sc *ServerContext, config *DbConf
 
 	var clientPartitionWindow *time.Duration
 	if config.ClientPartitionWindowSecs != nil {
-		clientPartitionWindow = new(time.Duration(*config.ClientPartitionWindowSecs) * time.Second)
+		// Database configs are not validated when they are loaded from the bucket. The range check comes before the
+		// conversion to a time.Duration, because a large value overflows it.
+		window := time.Duration(clientPartitionWindowSecsInRange(ctx, *config.ClientPartitionWindowSecs)) * time.Second
+		clientPartitionWindow = &window
 	}
 
 	bcryptCost := sc.Config.Auth.BcryptCost
