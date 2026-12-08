@@ -115,7 +115,7 @@ func (t *Tracker) HasRoom(next uint64) bool {
 // Complete records that run ticket has finished, then retires every consecutive finished ticket from head.
 // The retired runs' changed buffers are appended to passed (pass a reused scratch slice to avoid allocating)
 // in ticket order, and releasedThrough is the highest of the retired tickets'. That is usually the newest
-// ticket's, but a run ending in a late sequence can carry a lower releasedThrough than the run before it, and
+// ticket's, but a run holding only late sequences can carry a lower releasedThrough than the run before it, and
 // returning that would hold back a watermark the earlier run had already reached. If head did not move, passed
 // comes back with nothing appended and releasedThrough is 0.
 //

@@ -113,10 +113,51 @@ func TestDispatchReleasedAdvancesSequences(t *testing.T) {
 	})
 }
 
-// TestDispatchRunsAndBudget covers how a lock hold's release is cut into runs and limited to its budget of one run for
-// each free tracker slot. A cascade the budget cuts short must be resumed by whatever hold comes next, even one that
-// releases nothing of its own, or the rest of the cascade waits for the pending time-out although it has arrived.
-func TestDispatchRunsAndBudget(t *testing.T) {
+// recordingChannelCache records the dispatch calls the change cache makes, in order, and passes each to the real cache.
+type recordingChannelCache struct {
+	ChannelCache
+	calls []string
+}
+
+func (r *recordingChannelCache) advancePublishCursor(seq uint64) {
+	r.calls = append(r.calls, fmt.Sprintf("cursor %d", seq))
+	r.ChannelCache.advancePublishCursor(seq)
+}
+
+func (r *recordingChannelCache) dispatchEntry(ctx context.Context, change *LogEntry, changed []channels.ID) []channels.ID {
+	r.calls = append(r.calls, fmt.Sprintf("dispatch %d", change.Sequence))
+	return r.ChannelCache.dispatchEntry(ctx, change, changed)
+}
+
+func (r *recordingChannelCache) updateHighCacheSequence(seq uint64) {
+	r.calls = append(r.calls, fmt.Sprintf("watermark %d", seq))
+	r.ChannelCache.updateHighCacheSequence(seq)
+}
+
+// TestDispatchRaisesPublishCursorPerRun covers the order of the dispatch calls in a hold that releases several runs:
+// each run raises the cursor to its own releasedThrough before its entries are looked up, and the watermark after.
+func TestDispatchRaisesPublishCursorPerRun(t *testing.T) {
+	recorder := &recordingChannelCache{}
+	tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+		c.SetDispatchLimitsForTest(t, 1, 16)
+		recorder.ChannelCache = c.channelCache
+		c.channelCache = recorder
+	})
+	tc.cache.processEntry(tc.ctx, tc.docEntry(2))
+	tc.cache.processEntry(tc.ctx, tc.docEntry(3))
+	require.Empty(t, recorder.calls, "2 and 3 must wait in pending for 1")
+
+	tc.cache.processEntry(tc.ctx, tc.docEntry(1))
+	assert.Equal(t, []string{
+		"cursor 1", "dispatch 1", "watermark 1",
+		"cursor 2", "dispatch 2", "watermark 2",
+		"cursor 3", "dispatch 3", "watermark 3",
+	}, recorder.calls)
+}
+
+// TestDispatchReleasesWholeCascade covers cutting a hold's release into runs. A hold releases everything it can, even
+// a cascade larger than the tracker, so nothing that has arrived waits in pending for the time-out.
+func TestDispatchReleasesWholeCascade(t *testing.T) {
 	// requireState checks, after a hold, the next expected sequence, the number of entries left in pending, and the
 	// number of runs dispatched so far. Every run retires within its hold, so the watermark has to have reached
 	// everything released.
@@ -130,6 +171,8 @@ func TestDispatchRunsAndBudget(t *testing.T) {
 		assert.Equal(t, wantRuns+1, c.nextTicket, "next ticket: %s", msg)
 		assert.Equal(t, c.nextTicket, c.tracker.Head(), "every run must have retired: %s", msg)
 		assert.Equal(t, wantNext-1, c.channelCache.GetHighCacheSequence(), "watermark: %s", msg)
+		assert.Empty(t, c._released, "released entries left uncut: %s", msg)
+		assert.Zero(t, c._releasedHead, "released head: %s", msg)
 	}
 	limits := func(runSize int, capacity uint64) func(*changeCache) {
 		return func(c *changeCache) {
@@ -148,8 +191,8 @@ func TestDispatchRunsAndBudget(t *testing.T) {
 		requireState(t, tc, 8, 0, 3, "1-7 are released as runs of 3, 3 and 1")
 	})
 
-	t.Run("a cascade over the budget is resumed by later holds", func(t *testing.T) {
-		// Two runs of two, so a hold may release four entries.
+	t.Run("a cascade larger than the tracker is released in one hold", func(t *testing.T) {
+		// The tracker holds two runs of two, four entries, and the cascade is ten.
 		tc := startDispatchTestCache(t, 1, nil, limits(2, 2))
 		for seq := uint64(2); seq <= 10; seq++ {
 			tc.cache.processEntry(tc.ctx, tc.docEntry(seq))
@@ -157,70 +200,29 @@ func TestDispatchRunsAndBudget(t *testing.T) {
 		requireState(t, tc, 1, 9, 0, "2-10 wait for 1")
 
 		tc.cache.processEntry(tc.ctx, tc.docEntry(1))
-		requireState(t, tc, 5, 6, 2, "the hold releasing 1 stops after 4 entries")
-		assert.Equal(t, uint64(1), tc.cache.numPartialDrains)
-
-		// A duplicate releases nothing itself, but its hold resumes the drain.
-		tc.cache.processEntry(tc.ctx, tc.docEntry(1))
-		requireState(t, tc, 9, 2, 4, "the duplicate's hold releases 5-8")
-		assert.Equal(t, uint64(2), tc.cache.numPartialDrains)
-
-		// So does an unused range that was never pending, and this time the budget is enough.
-		tc.cache.releaseUnusedSequenceRange(tc.ctx, 1, 2, channels.NewFeedTimestampFromNow())
-		requireState(t, tc, 11, 0, 5, "the range's hold releases 9 and 10")
-		assert.Equal(t, uint64(2), tc.cache.numPartialDrains, "a hold that empties pending did not run out of budget")
+		requireState(t, tc, 11, 0, 5, "1-10 are released as five runs of two")
 	})
 
-	t.Run("a cascade over the budget is resumed by later arrivals", func(t *testing.T) {
-		// The same cascade as above, resumed by ordinary new documents. Each one lands in pending behind a gap,
-		// which doesn't drain pending itself, so only the resume releases what is left of the cascade.
-		tc := startDispatchTestCache(t, 1, nil, limits(2, 2))
-		for seq := uint64(2); seq <= 10; seq++ {
-			tc.cache.processEntry(tc.ctx, tc.docEntry(seq))
-		}
-		tc.cache.processEntry(tc.ctx, tc.docEntry(1))
-		requireState(t, tc, 5, 6, 2, "the hold releasing 1 stops after 4 entries")
-		assert.Equal(t, uint64(1), tc.cache.numPartialDrains)
-
-		// 11 hasn't arrived, so 12 waits in pending, and its hold releases 5-8.
-		tc.cache.processEntry(tc.ctx, tc.docEntry(12))
-		requireState(t, tc, 9, 3, 4, "12's hold releases 5-8, leaving 9, 10 and 12")
-		assert.Equal(t, uint64(2), tc.cache.numPartialDrains)
-
-		// 13 waits too. Its hold releases 9 and 10, and the drain stops at the gap, not the budget.
-		tc.cache.processEntry(tc.ctx, tc.docEntry(13))
-		requireState(t, tc, 11, 2, 5, "13's hold releases 9 and 10, then waits for 11")
-		assert.Equal(t, uint64(2), tc.cache.numPartialDrains, "a drain stopped by a gap did not run out of budget")
-
-		tc.cache.processEntry(tc.ctx, tc.docEntry(11))
-		requireState(t, tc, 14, 0, 7, "11 releases itself, 12 and 13 as two runs")
-		assert.Equal(t, uint64(2), tc.cache.numPartialDrains)
-	})
-
-	t.Run("the background release is limited to the budget", func(t *testing.T) {
+	t.Run("the background release empties everything releasable in one pass", func(t *testing.T) {
 		tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
 			c.SetDispatchLimitsForTest(t, 1, 2)
 			// Init has already started the background task on the default interval, so it won't run during the
-			// test. With no max wait, each call below releases, and skips whatever is missing.
+			// test. With no max wait, the call below releases, and skips whatever is missing.
 			c.options.CachePendingSeqMaxWait = 0
 		})
-		for seq := uint64(2); seq <= 6; seq++ {
+		for _, seq := range []uint64{2, 3, 5, 6} {
 			tc.cache.processEntry(tc.ctx, tc.docEntry(seq))
 		}
-		// 1 never arrives. Each call skips it if needed and releases two entries.
+		// 1 and 4 never arrive. One background hold skips each gap in turn and releases everything behind them.
 		require.NoError(t, tc.cache.InsertPendingEntries(tc.ctx))
-		requireState(t, tc, 4, 3, 2, "the first background hold skips 1 and releases 2 and 3")
-		require.NoError(t, tc.cache.InsertPendingEntries(tc.ctx))
-		requireState(t, tc, 6, 1, 4, "the second releases 4 and 5")
-		require.NoError(t, tc.cache.InsertPendingEntries(tc.ctx))
-		requireState(t, tc, 7, 0, 5, "the third releases 6")
+		requireState(t, tc, 7, 0, 4, "the background hold skips 1 and 4 and releases 2, 3, 5 and 6")
 		assert.Equal(t, uint64(0), tc.cache.GetMaxStableCachedForTest(t, tc.ctx), "1 is skipped, so nothing is stable")
 	})
 }
 
-// TestCutRuns covers how a lock hold's released entries are cut into runs: how many runs, which entries each holds,
-// its ticket, and where each lets the watermark move. Every released entry must be in exactly one run, in release
-// order.
+// TestCutRuns covers cutting released entries into runs: each run's entries, ticket and releasedThrough. Every entry
+// must be in exactly one run, in release order. Rows with appended entries stop part way, as a hold waiting for
+// tracker room does, and release more before cutting resumes.
 func TestCutRuns(t *testing.T) {
 	const firstTicket = 7
 
@@ -229,11 +231,20 @@ func TestCutRuns(t *testing.T) {
 		seqs            []uint64
 		releasedThrough uint64
 	}
+	// late is an entry released on the late path: below nextSequence when released, so it may follow higher
+	// sequences.
+	late := func(seq uint64) *LogEntry { return &LogEntry{Sequence: seq, Skipped: true} }
 	for _, test := range []struct {
-		name     string
-		runSize  int
-		released []*LogEntry
-		want     []wantRun
+		name         string
+		runSize      int
+		released     []*LogEntry
+		nextSequence uint64 // derived from released when 0: one past its highest sequence
+		// cutsBeforeAppend runs are cut first, then appended is released behind what is left and nextSequence
+		// becomes nextSequenceAfter, and cutting resumes until the queue is empty.
+		cutsBeforeAppend  int
+		appended          []*LogEntry
+		nextSequenceAfter uint64
+		want              []wantRun
 	}{
 		{
 			name:    "nothing released cuts no runs",
@@ -318,6 +329,146 @@ func TestCutRuns(t *testing.T) {
 				{seqs: []uint64{21}, releasedThrough: 21},
 			},
 		},
+		// Late sequences and unused ranges behind higher sequences, as when a hold releases more while an earlier
+		// hold's entries wait to be cut. An inner run's releasedThrough is the highest sequence anywhere in it.
+		{
+			name:     "a late sequence at the front of an inner run",
+			runSize:  2,
+			released: []*LogEntry{late(95), {Sequence: 107}, {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{95, 107}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "a late sequence in the middle of an inner run",
+			runSize:  3,
+			released: []*LogEntry{{Sequence: 106}, late(95), {Sequence: 107}, {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{106, 95, 107}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "a late sequence at the end of an inner run",
+			runSize:  2,
+			released: []*LogEntry{{Sequence: 107}, late(95), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107, 95}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "two late sequences ending an inner run",
+			runSize:  3,
+			released: []*LogEntry{{Sequence: 107}, late(95), late(96), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107, 95, 96}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			// The run's releasedThrough is below the run before it. The tracker keeps the highest releasedThrough
+			// among the runs it retires, so the watermark doesn't move back.
+			name:     "an inner run holding only a late sequence",
+			runSize:  1,
+			released: []*LogEntry{{Sequence: 107}, late(95), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107}, releasedThrough: 107},
+				{seqs: []uint64{95}, releasedThrough: 95},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:         "a late sequence as the final run, with skipped sequences after the release",
+			runSize:      1,
+			released:     []*LogEntry{{Sequence: 107}, late(95)},
+			nextSequence: 110,
+			want: []wantRun{
+				{seqs: []uint64{107}, releasedThrough: 107},
+				{seqs: []uint64{95}, releasedThrough: 109},
+			},
+		},
+		{
+			name:     "a late sequence behind entries waiting from an earlier hold",
+			runSize:  2,
+			released: []*LogEntry{{Sequence: 105}, {Sequence: 106}, {Sequence: 107}, late(95), {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{105, 106}, releasedThrough: 106},
+				{seqs: []uint64{107, 95}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:     "an unused range released from skipped at the end of an inner run, behind higher sequences",
+			runSize:  2,
+			released: []*LogEntry{{Sequence: 107}, {Sequence: 101, EndSequence: 104, UnusedSequence: true}, {Sequence: 108}},
+			want: []wantRun{
+				{seqs: []uint64{107, 101}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:              "a run that leaves entries uncut takes its highest sequence, and the run that empties the queue the later nextSequence",
+			runSize:           2,
+			released:          docEntries(10, 12),
+			cutsBeforeAppend:  1,
+			appended:          docEntries(13, 14),
+			nextSequenceAfter: 20,
+			want: []wantRun{
+				{seqs: []uint64{10, 11}, releasedThrough: 11},
+				{seqs: []uint64{12, 13}, releasedThrough: 13},
+				{seqs: []uint64{14}, releasedThrough: 19},
+			},
+		},
+		{
+			name:              "a run that empties the queue takes nextSequence at its cut, before more is released",
+			runSize:           2,
+			released:          docEntries(10, 11),
+			nextSequence:      15,
+			cutsBeforeAppend:  1,
+			appended:          docEntries(15, 15),
+			nextSequenceAfter: 16,
+			want: []wantRun{
+				{seqs: []uint64{10, 11}, releasedThrough: 14},
+				{seqs: []uint64{15}, releasedThrough: 15},
+			},
+		},
+		{
+			name:              "a late sequence released behind an entry left uncut",
+			runSize:           2,
+			released:          docEntries(105, 107),
+			cutsBeforeAppend:  1,
+			appended:          []*LogEntry{late(95)},
+			nextSequenceAfter: 108,
+			want: []wantRun{
+				{seqs: []uint64{105, 106}, releasedThrough: 106},
+				{seqs: []uint64{107, 95}, releasedThrough: 107},
+			},
+		},
+		{
+			name:              "a late sequence and a higher one released behind an entry left uncut",
+			runSize:           2,
+			released:          docEntries(105, 107),
+			cutsBeforeAppend:  1,
+			appended:          []*LogEntry{late(95), {Sequence: 108}},
+			nextSequenceAfter: 109,
+			want: []wantRun{
+				{seqs: []uint64{105, 106}, releasedThrough: 106},
+				{seqs: []uint64{107, 95}, releasedThrough: 107},
+				{seqs: []uint64{108}, releasedThrough: 108},
+			},
+		},
+		{
+			name:         "the final run covers sequences skipped after the release",
+			runSize:      2,
+			released:     docEntries(10, 12),
+			nextSequence: 20,
+			want: []wantRun{
+				{seqs: []uint64{10, 11}, releasedThrough: 11},
+				{seqs: []uint64{12}, releasedThrough: 19},
+			},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			nextSequence := uint64(10)
@@ -328,16 +479,27 @@ func TestCutRuns(t *testing.T) {
 			for _, entry := range test.released {
 				nextSequence = max(nextSequence, entry.Sequence+1)
 			}
+			if test.nextSequence != 0 {
+				nextSequence = test.nextSequence
+			}
 			c := &changeCache{
 				runSize:      test.runSize,
 				nextTicket:   firstTicket,
 				nextSequence: nextSequence,
-				released:     test.released,
+				_released:    test.released,
 			}
 			var runs []dispatchRun
-			c._cutRuns(func(run dispatchRun) {
-				runs = append(runs, run)
-			})
+			for len(runs) < test.cutsBeforeAppend {
+				runs = append(runs, c._cutRun())
+			}
+			if test.appended != nil {
+				c._released = append(c._released, test.appended...)
+				c.nextSequence = test.nextSequenceAfter
+				nextSequence = test.nextSequenceAfter
+			}
+			for c._releasedHead < len(c._released) {
+				runs = append(runs, c._cutRun())
+			}
 
 			require.Len(t, runs, len(test.want), "number of runs")
 			for i, run := range runs {
@@ -348,31 +510,33 @@ func TestCutRuns(t *testing.T) {
 				assert.Equal(t, test.want[i].seqs, seqs, "run %d entries", i)
 				assert.Equal(t, test.want[i].releasedThrough, run.releasedThrough, "run %d releasedThrough", i)
 				assert.Equal(t, uint64(firstTicket+i), run.ticket, "run %d ticket", i)
+
+				// Whatever the expected values say: a run covers its own entries, and nothing at or past
+				// nextSequence, which hasn't been released.
+				for _, entry := range run.entries {
+					assert.GreaterOrEqual(t, run.releasedThrough, max(entry.Sequence, entry.EndSequence), "run %d releasedThrough covers its entries", i)
+				}
+				assert.Less(t, run.releasedThrough, nextSequence, "run %d releasedThrough is below nextSequence", i)
 			}
 			assert.Equal(t, uint64(firstTicket+len(runs)), c.nextTicket, "one ticket per run")
 		})
 	}
 }
 
-// TestLateSequenceRemovedByItsRun covers late sequences through ordering, cutting and dispatch: a late arrival must
-// leave skippedSeqs from the run that holds it, even when its hold also resumes a cut-short cascade over several runs. Removing it from any later run would, once runs finish out of
-// order, let the stable sequence pass it before it is cached.
+// TestLateSequenceRemovedByItsRun covers a late arrival leaving skippedSeqs from the run that holds it. A later run
+// could finish first, once runs are cached concurrently, and let the stable sequence pass it before it is cached.
 func TestLateSequenceRemovedByItsRun(t *testing.T) {
-	// 1 and 2 are skipped, then arrive late, each in its own hold. Before they do, a cascade from 3 is cut short by
-	// the budget, leaving numWaiting releasable entries for the late arrivals' holds to resume.
+	// 1 and 2 are skipped, then a cascade larger than the tracker is released, then 1 and 2 arrive late, each in its
+	// own hold.
 	lateSeqs := []uint64{1, 2}
 	for _, test := range []struct {
-		name       string
-		runSize    int
-		capacity   uint64
-		numWaiting int
-		wantRuns   []uint64 // runs dispatched by each late arrival's hold
+		name     string
+		runSize  int
+		capacity uint64
 	}{
-		{name: "nothing to resume", runSize: 2, capacity: 2, numWaiting: 0, wantRuns: []uint64{1, 1}},
-		{name: "resumed entries fit in the late sequence's run", runSize: 3, capacity: 1, numWaiting: 5, wantRuns: []uint64{1, 1}},
-		{name: "resumed entries spill into later runs", runSize: 2, capacity: 2, numWaiting: 5, wantRuns: []uint64{2, 2}},
-		{name: "a run size of one", runSize: 1, capacity: 4, numWaiting: 6, wantRuns: []uint64{4, 4}},
-		{name: "only the first late arrival resumes", runSize: 2, capacity: 4, numWaiting: 3, wantRuns: []uint64{2, 1}},
+		{name: "a run size of one", runSize: 1, capacity: 2},
+		{name: "runs of two", runSize: 2, capacity: 2},
+		{name: "runs of three", runSize: 3, capacity: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			// removedBy is the ticket of the run dispatching when each sequence left skippedSeqs. Dispatch is
@@ -387,7 +551,6 @@ func TestLateSequenceRemovedByItsRun(t *testing.T) {
 				})
 			})
 			c := tc.cache
-			budget := test.runSize * int(test.capacity)
 			// The cache reads its options under its lock, from the background task as well as these calls.
 			setMaxPending := func(maxNum int) {
 				c.lock.Lock()
@@ -400,27 +563,25 @@ func TestLateSequenceRemovedByItsRun(t *testing.T) {
 			c.processEntry(tc.ctx, tc.docEntry(3))
 			require.True(t, c.WasSkipped(1) && c.WasSkipped(2))
 
-			// 4 waits for 5 behind it, then arrives and releases a budget's worth, leaving numWaiting.
+			// 4 waits for 5 onwards behind it, then arrives and releases a cascade larger than the tracker.
 			setMaxPending(1000)
-			lastSeq := uint64(4 + budget + test.numWaiting - 1)
+			lastSeq := uint64(4 + 2*test.runSize*int(test.capacity))
 			for seq := uint64(5); seq <= lastSeq; seq++ {
 				c.processEntry(tc.ctx, tc.docEntry(seq))
 			}
 			c.processEntry(tc.ctx, tc.docEntry(4))
-			numPending, _, _ := c.DispatchStateForTest(t)
-			require.Equal(t, test.numWaiting, numPending, "left by the cascade")
+			numPending, _ := c.DispatchStateForTest(t)
+			require.Zero(t, numPending, "the cascade is released in one hold")
 
-			for i, seq := range lateSeqs {
-				_, _, firstTicket := c.DispatchStateForTest(t)
+			for _, seq := range lateSeqs {
+				_, firstTicket := c.DispatchStateForTest(t)
 				c.processEntry(tc.ctx, tc.docEntry(seq))
-				_, _, nextTicket := c.DispatchStateForTest(t)
+				_, nextTicket := c.DispatchStateForTest(t)
 
-				assert.Equal(t, test.wantRuns[i], nextTicket-firstTicket, "runs dispatched by %d's hold", seq)
-				assert.Equal(t, firstTicket, removedBy[seq], "%d must leave skippedSeqs from its hold's first run, which holds it", seq)
+				assert.Equal(t, uint64(1), nextTicket-firstTicket, "runs dispatched by %d's hold", seq)
+				assert.Equal(t, firstTicket, removedBy[seq], "%d must leave skippedSeqs from its hold's run", seq)
 				assert.False(t, c.WasSkipped(seq))
 			}
-			numPending, _, _ = c.DispatchStateForTest(t)
-			assert.Equal(t, max(0, test.numWaiting-2*(budget-1)), numPending, "each late arrival's hold resumes up to its budget")
 		})
 	}
 }
@@ -519,4 +680,111 @@ func TestPutNotifyBuffer(t *testing.T) {
 		// The buffer is left as it was, so the pool never got it: a pooled buffer is always cleared first.
 		assert.Equal(t, []channels.ID{channels.NewID("A", 1)}, buf)
 	})
+}
+
+// TestFlaggedSkippedEntryOrdering covers a copy flagged Skipped after its sequence was released, which DocChanged can
+// cause by flagging without the lock. Ordering must drop it, or a feed reads it twice from a late log.
+func TestFlaggedSkippedEntryOrdering(t *testing.T) {
+	// Sequence 1 is skipped and 2 released in order before each row runs.
+	const skippedSeq, inOrderSeq = uint64(1), uint64(2)
+	flagged := func(entry *LogEntry) *LogEntry {
+		entry.Skipped = true
+		return entry
+	}
+	for _, test := range []struct {
+		name        string
+		lateArrival bool                                  // whether skippedSeq arrives late, unflagged, before the copy
+		copyOf      func(tc *dispatchTestCache) *LogEntry // the entry ordered after the setup
+		wantRuns    uint64                                // runs dispatched by the copy's hold
+	}{
+		{
+			name:        "flagged copy after the late arrival is a duplicate",
+			lateArrival: true,
+			copyOf:      func(tc *dispatchTestCache) *LogEntry { return flagged(tc.docEntry(skippedSeq)) },
+			wantRuns:    0,
+		},
+		{
+			name:        "flagged unused copy after the late arrival is a duplicate",
+			lateArrival: true,
+			copyOf: func(tc *dispatchTestCache) *LogEntry {
+				return &LogEntry{Sequence: skippedSeq, UnusedSequence: true, Skipped: true, CollectionID: tc.collectionID}
+			},
+			wantRuns: 0,
+		},
+		{
+			name:        "unflagged copy after the late arrival is a duplicate",
+			lateArrival: true,
+			copyOf:      func(tc *dispatchTestCache) *LogEntry { return tc.docEntry(skippedSeq) },
+			wantRuns:    0,
+		},
+		{
+			name:     "flagged copy of a sequence released in order is a duplicate",
+			copyOf:   func(tc *dispatchTestCache) *LogEntry { return flagged(tc.docEntry(inOrderSeq)) },
+			wantRuns: 0,
+		},
+		{
+			name:     "flagged late arrival is released once",
+			copyOf:   func(tc *dispatchTestCache) *LogEntry { return flagged(tc.docEntry(skippedSeq)) },
+			wantRuns: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			removals := map[uint64]int{}
+			tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+				c.SetRemoveSkippedHookForTest(t, func(seq uint64) {
+					removals[seq]++
+				})
+			})
+			c := tc.cache
+
+			// The channel cache must exist before the late arrival, or nothing is appended to its late log.
+			single, err := c.channelCache.getSingleChannelCache(tc.ctx, channels.NewID("A", tc.collectionID))
+			require.NoError(t, err)
+			// Register as a feed does, so the late log keeps everything appended after this point for us to read,
+			// rather than purging entries nobody is listening to.
+			lateFeedSince := single.RegisterLateSequenceClient()
+			numInLateFeed := func(seq uint64) int {
+				entries, _, err := single.GetLateSequencesSince(lateFeedSince)
+				require.NoError(t, err)
+				n := 0
+				for _, entry := range entries {
+					if entry.Sequence == seq {
+						n++
+					}
+				}
+				return n
+			}
+
+			// With no room in pending, 2 skips 1 at once. The cache reads its options under its lock.
+			func() {
+				c.lock.Lock()
+				defer c.lock.Unlock()
+				c.options.CachePendingSeqMaxNum = 0
+			}()
+			c.processEntry(tc.ctx, tc.docEntry(inOrderSeq))
+			require.True(t, c.WasSkipped(skippedSeq))
+
+			wantRemovals, wantInLateFeed := 0, 0
+			if test.lateArrival {
+				c.processEntry(tc.ctx, tc.docEntry(skippedSeq))
+				require.False(t, c.WasSkipped(skippedSeq))
+				wantRemovals, wantInLateFeed = 1, 1
+			}
+
+			copyEntry := test.copyOf(tc)
+			_, firstTicket := c.DispatchStateForTest(t)
+			c.processEntry(tc.ctx, copyEntry)
+			_, nextTicket := c.DispatchStateForTest(t)
+
+			assert.Equal(t, test.wantRuns, nextTicket-firstTicket, "runs dispatched by the copy's hold")
+			if test.wantRuns > 0 {
+				wantRemovals, wantInLateFeed = 1, 1
+			}
+			assert.Equal(t, wantRemovals, removals[skippedSeq], "times %d left skippedSeqs", skippedSeq)
+			assert.Equal(t, wantInLateFeed, numInLateFeed(skippedSeq), "times a late feed on channel A reads %d", skippedSeq)
+			assert.Zero(t, numInLateFeed(inOrderSeq), "%d was never late", inOrderSeq)
+			assert.Zero(t, removals[inOrderSeq], "%d was never skipped", inOrderSeq)
+			assert.Equal(t, wantRemovals == 0, c.WasSkipped(skippedSeq), "%d is skipped until it arrives", skippedSeq)
+		})
+	}
 }

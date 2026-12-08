@@ -22,8 +22,8 @@ import (
 
 // TestChangeCacheBackgroundTaskBounds pins how long the cache's two housekeeping tasks take at worst. Each task wakes
 // every half of its max wait. The fuzz harness only checks that the cache ends in a consistent state, so a task that
-// ran at the wrong interval would otherwise pass. The tests in this file run with the largest dispatch limits, so that
-// no lock hold's budget cuts a release short and changes the timing they pin.
+// ran at the wrong interval would otherwise pass. The tests in this file run with the largest dispatch limits, as
+// production does.
 func TestChangeCacheBackgroundTaskBounds(t *testing.T) {
 	base.SetUpTestLogging(t, base.LevelWarn, base.KeyAll)
 	env := newFuzzEnv(t)

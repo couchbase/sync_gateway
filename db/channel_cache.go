@@ -40,15 +40,18 @@ type ChannelCache interface {
 	// Initializes the cache high sequence value
 	Init(initialSequence uint64)
 
-	// advancePublishCursor raises the publish cursor to seq. Must be called before an entry at or below seq is
-	// dispatched, so that channel caches created concurrently fence it correctly.
+	// The change cache caches released entries with these three methods. For each run, in this order:
+	//  1. advancePublishCursor(releasedThrough), before any channel cache lookup, so new caches fence the run.
+	//  2. dispatchEntry for each of the run's entries.
+	//  3. updateHighCacheSequence(watermark), once the run and every run before it are cached.
+
+	// advancePublishCursor raises the highest sequence released for caching to seq.
 	advancePublishCursor(seq uint64)
 
-	// dispatchEntry inserts a released entry into its active channel caches and appends the channels to notify to
-	// changed, returning the extended slice. It leaves the publish cursor and high cache sequence to the caller.
+	// dispatchEntry inserts change into its active channel caches and returns changed with the channels to notify.
 	dispatchEntry(ctx context.Context, change *LogEntry, changed []channels.ID) []channels.ID
 
-	// updateHighCacheSequence raises the high cache sequence to seq, once every entry at or below it is cached.
+	// updateHighCacheSequence raises the highest sequence readable from the cache to seq.
 	updateHighCacheSequence(seq uint64)
 
 	// Remove purges the given doc IDs from all channel caches and returns the number of items removed.
