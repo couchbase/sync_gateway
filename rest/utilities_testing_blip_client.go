@@ -145,7 +145,7 @@ func (btcc *BlipTesterCollectionClient) OneShotChangesSince(ctx context.Context,
 		}
 		btcc.seqLock.Unlock()
 		base.DebugfCtx(ctx, base.KeySGTest, "OneShotChangesSince: since=%d, _seqLast=%d - iterating", since, seqLast)
-		for seq := since; seq <= seqLast; seq++ {
+		for seq := since + 1; seq <= seqLast; seq++ {
 			change, ok := btcc.getProposeChangesForSeq(seq)
 			// filter non-latest entries in cases where we haven't pruned _seqStore
 			if !ok {
@@ -160,7 +160,7 @@ func (btcc *BlipTesterCollectionClient) OneShotChangesSince(ctx context.Context,
 	}
 }
 
-// changesSince returns a channel which will yield proposed versions of changes that are the given since value.
+// changesSince returns a channel which will yield proposed versions of changes newer than the given since value.
 // The channel will be closed when the iteration is finished. In the case of a continuous iteration, the channel will remain open until the context is cancelled.
 func (btcc *BlipTesterCollectionClient) changesSince(ctx context.Context, since clientSeq, continuous bool) chan *proposeChangeBatchEntry {
 	ch := make(chan *proposeChangeBatchEntry)
