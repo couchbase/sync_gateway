@@ -90,8 +90,9 @@ type changeCache struct {
 	admitWaiters          atomic.Int32                  // Ordering holds waiting on admitCond. Raised under the lock before checking the tracker; see _waitForRoom.
 	lateInFlight          lateInFlight                  // Late sequences released but not yet removed from skippedSeqs by their run.
 	runsDispatched        atomic.Uint64                 // Runs a dispatch worker has finished, retire included.
-	headSince             atomic.Int64                  // When the tracker's head run became the oldest in flight, as nanoseconds since initTime; see headAge.
-	backpressure          dispatchBackpressure          // The current spell of waiting for tracker room, for logging. Guarded by the lock.
+	headSince             atomic.Int64                  // When the tracker's head run became the oldest in flight, as nanoseconds since headEpoch; see headAge.
+	headEpoch             time.Time                     // The time headSince counts from. Set once by Init, so workers read it without the lock; Clear resets initTime, not this.
+	lastHeadAgeWarn       atomic.Int64                  // When checkDispatchHeadAge last warned, as Unix nanoseconds; zero if it hasn't.
 	lock                  sync.RWMutex                  // Coordinates access to struct fields
 	options               CacheOptions                  // Cache config
 	terminator            chan bool                     // Signal termination of background goroutines
@@ -190,6 +191,7 @@ func (c *changeCache) Init(ctx context.Context, dbContext *DatabaseContext, chan
 	c.receivedSeqs = make(map[uint64]struct{})
 	c.terminator = make(chan bool)
 	c.initTime = time.Now()
+	c.headEpoch = c.initTime
 	c.skippedSeqs = NewSkippedSequenceSkiplist()
 	c.lastAddPendingTime = time.Now().UnixNano()
 	c.sgCfgPrefix = dbContext.MetadataKeys.SGCfgPrefix(c.db.Options.GroupID)
@@ -227,7 +229,6 @@ func (c *changeCache) Init(ctx context.Context, dbContext *DatabaseContext, chan
 	if c.options.DispatchWorkers <= 0 {
 		c.options.DispatchWorkers = DefaultDispatchWorkers
 	}
-	c.backpressure.quietPeriod = dispatchBackpressureQuietPeriod
 
 	base.InfofCtx(ctx, base.KeyCache, "Initializing changes cache for %s with options %+v", base.UD(c.db.Name), c.options)
 
@@ -365,6 +366,8 @@ func (c *changeCache) EnableChannelIndexing(enable bool) {
 
 // Triggers _releasePending if it hasn't been run in CachePendingSeqMaxWait.  Error returned to fulfil BackgroundTaskFunc signature.
 func (c *changeCache) InsertPendingEntries(ctx context.Context) error {
+	// Checked first, as the ordering below can itself wait for tracker room behind a stuck worker.
+	c.checkDispatchHeadAge(ctx)
 
 	lastAddPendingLogsTime := atomic.LoadInt64(&c.lastAddPendingTime)
 	if time.Since(time.Unix(0, lastAddPendingLogsTime)) < c.options.CachePendingSeqMaxWait {

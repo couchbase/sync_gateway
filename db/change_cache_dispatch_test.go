@@ -884,14 +884,15 @@ func requireClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	}
 }
 
-// requireAdmissionWaits waits until n waits for tracker room have started and the last is in admitCond.Wait. A hold
-// keeps c.lock until it is in Wait, so a count read under the lock includes the wait's logging.
-func requireAdmissionWaits(t *testing.T, c *changeCache, n int64, msg string) {
+// requireAdmissionWaits waits until n ordering holds are waiting for tracker room in admitCond.Wait now; earlier waits
+// that have ended don't count. admitWaiters is raised before the room check, but a hold keeps c.lock until it is in
+// Wait, and has counted its wait by then, so a count read under the lock is of holds in Wait.
+func requireAdmissionWaits(t *testing.T, c *changeCache, n int32, msg string) {
 	t.Helper()
 	require.EventuallyWithT(t, func(collectT *assert.CollectT) {
 		c.lock.RLock()
 		defer c.lock.RUnlock()
-		assert.Equal(collectT, n, c.db.DbStats.Cache().DispatchAdmissionWaits.Value())
+		assert.Equal(collectT, n, c.admitWaiters.Load())
 	}, 10*time.Second, time.Millisecond, msg)
 }
 
@@ -1041,8 +1042,8 @@ func TestDispatchHeadAgeAfterIdle(t *testing.T) {
 	const idle = time.Hour
 	hold := make(chan struct{})
 	tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
-		c.SetInitTimeForTest(t, time.Now().Add(-idle))
-		c.headSince.Store(1) // nanoseconds since initTime: the head last moved just after the start, an hour ago
+		c.headEpoch = time.Now().Add(-idle)
+		c.headSince.Store(1) // nanoseconds since headEpoch: the head last moved just after the start, an hour ago
 		c.SetDispatchRunHookForTest(t, func(uint64) {
 			<-hold
 		})
@@ -1064,54 +1065,50 @@ func TestDispatchHeadAgeAfterIdle(t *testing.T) {
 	c.WaitForDispatchForTest(t)
 }
 
-// TestDispatchBackpressureLogs covers logging a spell of waiting for tracker room: once when it starts, not again for
-// a second hold waiting in the same spell, and once when it ends after the quiet period.
-func TestDispatchBackpressureLogs(t *testing.T) {
-	base.SetUpTestLogging(t, base.LevelInfo, base.KeyCache)
+// TestDispatchHeadAgeWarning covers the warning for a stuck head run: none while the head is young, one once it has
+// held the watermark past the threshold, and no repeat within the interval.
+func TestDispatchHeadAgeWarning(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelWarn, base.KeyCache)
+	// A long pending wait keeps the background task, which also checks, from warning between the test's own checks.
+	options := DefaultCacheOptions()
+	options.CachePendingSeqMaxWait = time.Hour
 	hold := make(chan struct{})
-	tc := heldDispatchCache(t, hold)
+	tc := startDispatchTestCache(t, 1, &options, func(c *changeCache) {
+		c.options.DispatchWorkers = 1
+		c.SetDispatchRunHookForTest(t, func(uint64) {
+			<-hold
+		})
+	})
+	// Release the held worker before Stop waits for it, should the test fail first.
+	releaseRun := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(releaseRun)
 	c := tc.cache
+	const warning = "a dispatch worker may be stuck"
+
+	c.processEntry(tc.ctx, tc.docEntry(1))
+	require.EventuallyWithT(t, func(collectT *assert.CollectT) {
+		assert.Equal(collectT, 1, c.db.DbStats.Cache().DispatchWorkersBusy.Value())
+	}, 10*time.Second, time.Millisecond, "the worker must be held on the run")
+	base.AssertLogNotContains(t, warning, func() {
+		c.checkDispatchHeadAge(tc.ctx)
+	})
+
+	// Moving headEpoch back ages the held head run without waiting out the threshold. The worker is held before its
+	// retire, so nothing reads headEpoch without the lock until it is released.
 	func() {
 		c.lock.Lock()
 		defer c.lock.Unlock()
-		c.backpressure.quietPeriod = time.Millisecond
+		c.headEpoch = c.headEpoch.Add(-time.Hour)
 	}()
-	const startMsg = "Change cache waiting for room to cache sequences"
-	const endMsg = "Change cache no longer waiting for room to cache sequences"
-
-	holdDone := make(chan struct{})
-	base.AssertLogContains(t, startMsg, func() {
-		go func() {
-			defer close(holdDone)
-			c.processEntry(tc.ctx, tc.docEntry(1))
-		}()
-		requireAdmissionWaits(t, c, 1, "the first hold must wait for tracker room")
+	base.AssertLogContains(t, warning, func() {
+		c.checkDispatchHeadAge(tc.ctx)
+	})
+	base.AssertLogNotContains(t, warning, func() {
+		c.checkDispatchHeadAge(tc.ctx)
 	})
 
-	// Sequence 5 is released behind 3 and 4, which the first hold hasn't cut, so its hold waits too.
-	secondDone := make(chan struct{})
-	base.AssertLogNotContains(t, startMsg, func() {
-		go func() {
-			defer close(secondDone)
-			c.processEntry(tc.ctx, tc.docEntry(5))
-		}()
-		requireAdmissionWaits(t, c, 2, "the second hold must wait for tracker room")
-	})
-
-	// The spell ends at the first hold after the quiet period that doesn't wait. That can be the background task
-	// releasing pending sequences, at any point after the waits end, so the capture starts before they do.
-	base.AssertLogContains(t, endMsg, func() {
-		close(hold)
-		requireClosed(t, holdDone, "the first hold must finish once runs retire")
-		requireClosed(t, secondDone, "the second hold must finish once runs retire")
-		c.WaitForDispatchForTest(t)
-		time.Sleep(10 * time.Millisecond)
-		c.processEntry(tc.ctx, tc.docEntry(6))
-	})
-	c.lock.RLock()
-	defer c.lock.RUnlock()
-	assert.True(t, c.backpressure.since.IsZero(), "the spell is over")
-	assert.Zero(t, c.backpressure.waits, "the next spell counts from zero")
+	releaseRun()
+	c.WaitForDispatchForTest(t)
 }
 
 // TestLateSequenceCachedBeforeLeavingSkipped covers the order a run handles a late sequence in: it must be in its
