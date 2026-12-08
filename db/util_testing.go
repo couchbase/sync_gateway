@@ -2011,9 +2011,6 @@ func NewBypassChannelCacheForTest(_ testing.TB, queryHandler ChannelQueryHandler
 	return &bypassChannelCache{channel: channel, queryHandler: queryHandler}
 }
 
-// The two cache implementations are exported under aliases because some test code has to name
-// the type rather than merely hold it: a type assertion, and a closure whose result type is the
-// concrete cache. An accessor cannot stand in for either.
 // watermarkObservingChannelCache passes everything through to its channel cache, and after each raise of the high
 // cache sequence calls observe with the sequence raised to, on the goroutine that raised it. It passes seq rather than
 // reading the watermark back, as another worker can raise it further in between and that advance would go unseen.
@@ -2034,6 +2031,9 @@ func NewWatermarkObservingChannelCacheForTest(_ testing.TB, cache ChannelCache, 
 	return &watermarkObservingChannelCache{ChannelCache: cache, observe: observe}
 }
 
+// The two cache implementations are exported under aliases because some test code has to name
+// the type rather than merely hold it: a type assertion, and a closure whose result type is the
+// concrete cache. An accessor cannot stand in for either.
 type ChannelCacheImplForTest = channelCacheImpl
 type SingleChannelCacheImplForTest = singleChannelCacheImpl
 

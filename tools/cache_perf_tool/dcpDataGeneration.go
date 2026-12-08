@@ -243,7 +243,11 @@ func (dcp *dcpDataGen) flatOutWriter(ctx context.Context, vbs []uint16) {
 	dw := &docWriter{dcp: dcp}
 	for i := 0; ctx.Err() == nil; i = (i + 1) % len(vbs) {
 		if pause := dcp.throttle.Load(); pause > 0 {
-			time.Sleep(time.Duration(pause))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(pause)):
+			}
 		}
 		w := dcp.allocateWrite(vbSeqs[i])
 		vbSeqs[i]++

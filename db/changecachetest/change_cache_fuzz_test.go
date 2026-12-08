@@ -284,13 +284,13 @@ func (h *fuzzHarness) recordNotification(chans channels.Set) {
 	h.trackNotification(chans)
 }
 
-// recordSkippedRemoved is the cache's hook for a sequence leaving the skipped list on arrival. It is called on a
-// dispatch worker, possibly several at once, so it only records, under skippedLock.
 // fuzzRemoval is a late sequence leaving the skipped list, and the ticket of the run that removed it.
 type fuzzRemoval struct {
 	ticket, seq uint64
 }
 
+// recordSkippedRemoved is the cache's hook for a sequence leaving the skipped list on arrival. It is called on a
+// dispatch worker, possibly several at once, so it only records, under skippedLock.
 func (h *fuzzHarness) recordSkippedRemoved(ticket, seq uint64) {
 	h.skippedLock.Lock()
 	defer h.skippedLock.Unlock()
@@ -988,6 +988,21 @@ func fuzzSeeds() map[string][]byte {
 		"lengthPruneThenLateArrival": newScriptBuilder().config(cfg).config(func(c *fuzzConfig) { c.PendingMaxNum = 3; c.ChannelMaxLen = 3 }).
 			Write(1, chanMask("A"), false).Write(0, chanMask("A"), false).Write(2, chanMask("A"), false).Write(0, chanMask("A"), false).
 			Deliver(1).Deliver(1).Withhold().FeedRead(0).Write(0, chanMask("A"), true).Write(7, chanMask("A"), false).Bytes(),
+		// Found by fuzzing: one delivery adds late sequences from two runs to the same late log, with one worker, so the
+		// late log check must find them in ticket order.
+		"lateAddsFromTwoRunsOneWorker": newScriptBuilder().
+			config(func(c *fuzzConfig) {
+				c.RunSize = 17
+				c.TrackerCapacity = 8
+				c.ChannelMaxLen = 15
+				c.Flags = 49
+				c.FeedMasks = [fuzzNumFeeds]uint8{16, 16, 16, 16}
+				c.ChannelMinLen = 48
+				c.Spare = [5]uint8{48, 48, 48, 48, 48}
+			}).
+			add(opWrite, 48, 49, 48).add(opWrite, 48, 48, 48).add(opWrite, 48, 48, 48).add(opWrite, 48, 48, 48).
+			add(opWrite, 48, 48, 48).Duplicate(48).Withhold().Unused().DeliverAt(5, 4).TimeoutPending().add(opNop).
+			DeliverAt(8, 6).Bytes(),
 	}
 }
 

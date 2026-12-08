@@ -22,15 +22,25 @@ import (
 
 // existingCache returns a channel's cache without creating it.
 func (h *fuzzHarness) existingCache(name string) (db.SingleChannelCache, bool) {
+	cache, err := h.lookupCache(name)
+	if err != nil {
+		h.failf("%v", err)
+	}
+	return cache, cache != nil
+}
+
+// lookupCache is existingCache for a dispatch worker: it reports an unexpected cache as an error rather than failing
+// the test, and touches nothing the test goroutine owns. It returns nil and no error if the cache doesn't exist.
+func (h *fuzzHarness) lookupCache(name string) (db.SingleChannelCache, error) {
 	value, ok := h.channelCache.ChannelCachesForTest(h.t).Get(h.channelID(name))
 	if !ok {
-		return nil, false
+		return nil, nil
 	}
 	cache, ok := value.(db.SingleChannelCache)
 	if !ok {
-		h.failf("channel cache for %s has unexpected type %T", name, value)
+		return nil, fmt.Errorf("channel cache for %s has unexpected type %T", name, value)
 	}
-	return cache, true
+	return cache, nil
 }
 
 // snapshot reads one channel's cache if it exists, or returns nil.
@@ -39,20 +49,38 @@ func (h *fuzzHarness) snapshot(name string) *fuzzCacheSnapshot {
 	if !ok {
 		return nil
 	}
-	// A read since sequence 0 returns the whole log together with validFrom, both under one lock.
+	return readSnapshot(name, cache)
+}
+
+// readSnapshot reads cache's whole log. A read since sequence 0 returns the log together with validFrom, both under
+// one lock.
+func readSnapshot(name string, cache db.SingleChannelCache) *fuzzCacheSnapshot {
 	validFrom, entries := cache.GetCachedChanges(db.ChangesOptions{})
 	return &fuzzCacheSnapshot{name: name, validFrom: validFrom, entries: entries}
 }
 
 // snapshots reads every channel cache that exists, keyed by channel name.
 func (h *fuzzHarness) snapshots() map[string]*fuzzCacheSnapshot {
-	snaps := make(map[string]*fuzzCacheSnapshot, len(allChannelNames))
-	for _, name := range allChannelNames {
-		if snap := h.snapshot(name); snap != nil {
-			snaps[name] = snap
-		}
+	snaps, err := h.lookupSnapshots()
+	if err != nil {
+		h.failf("%v", err)
 	}
 	return snaps
+}
+
+// lookupSnapshots is snapshots for a dispatch worker, which reports an unexpected cache as an error; see lookupCache.
+func (h *fuzzHarness) lookupSnapshots() (map[string]*fuzzCacheSnapshot, error) {
+	snaps := make(map[string]*fuzzCacheSnapshot, len(allChannelNames))
+	for _, name := range allChannelNames {
+		cache, err := h.lookupCache(name)
+		if err != nil {
+			return nil, err
+		}
+		if cache != nil {
+			snaps[name] = readSnapshot(name, cache)
+		}
+	}
+	return snaps, nil
 }
 
 // checkAfterOp checks the properties that hold after every op.
@@ -108,6 +136,7 @@ type fuzzAdvance struct {
 	watermark uint64
 	skipped   map[uint64]bool // each advance candidate at or below the watermark, and whether it was skipped
 	snaps     map[string]*fuzzCacheSnapshot
+	err       error // set if the caches couldn't be read, for checkAdvances to report on the test goroutine
 }
 
 // refreshAdvanceCandidates records the sequences of each document's newest delivered revision, which an advance's
@@ -123,8 +152,10 @@ func (h *fuzzHarness) refreshAdvanceCandidates() {
 }
 
 // observeWatermark records an advance of the watermark for checkAdvances. It runs on the publishing dispatch worker,
-// so it reads only what has its own lock. The skipped list is read before the caches: a late sequence leaves it only
-// once cached, so a sequence found not skipped is in every cache the snapshot then reads.
+// so it reads only what has its own lock, and records a failure rather than failing the test: t.FailNow is only valid
+// on the test goroutine, and a worker that never returned would leave its run unretired. The skipped list is read
+// before the caches: a late sequence leaves it only once cached, so a sequence found not skipped is in every cache the
+// snapshot then reads.
 func (h *fuzzHarness) observeWatermark(watermark uint64) {
 	adv := fuzzAdvance{watermark: watermark, skipped: map[uint64]bool{}}
 	for _, seq := range *h.advanceCandidates.Load() {
@@ -132,7 +163,7 @@ func (h *fuzzHarness) observeWatermark(watermark uint64) {
 			adv.skipped[seq] = h.cache.WasSkipped(seq)
 		}
 	}
-	adv.snaps = h.snapshots()
+	adv.snaps, adv.err = h.lookupSnapshots()
 	h.advanceLock.Lock()
 	defer h.advanceLock.Unlock()
 	h.advances = append(h.advances, adv)
@@ -144,6 +175,9 @@ func (h *fuzzHarness) observeWatermark(watermark uint64) {
 func (h *fuzzHarness) checkAdvances() {
 	h.t.Helper()
 	for _, adv := range h.takeAdvances() {
+		if adv.err != nil {
+			h.failf("T2: reading the channel caches as the watermark advanced to %d: %v", adv.watermark, adv.err)
+		}
 		h.checkProcessedCached("T2", adv.watermark+1, func(seq uint64) bool {
 			skipped, recorded := adv.skipped[seq]
 			// A sequence the advance didn't record was delivered later, and says nothing about this advance.
@@ -335,11 +369,9 @@ func (h *fuzzHarness) lateAdds(ev *fuzzEvent, arrived []fuzzRemoval) map[string]
 }
 
 // applyLateAdds applies one delivery's late adds to a channel's late log model, and returns the new model.
-//
-// Runs are cached concurrently, so only one run's adds are sure to land in release order. A new entry has no listener
-// and the purge drops from the front by listeners and length alone, so running it on the adds in any order gives how
-// many survive, as the tail of the log. The tail is accepted if some interleaving of the runs could end with it: each
-// run's entries in run order, and the last of that run's adds. With one worker this is the exact check.
+// Runs cache concurrently, so the tail may be any interleaving of the runs, each in its own order. The purge looks only
+// at listeners and length, so how many entries survive does not depend on that order. One worker caches runs in ticket
+// order, and adds is in ticket order, so then the tail must be exactly the last of the adds.
 func (h *fuzzHarness) applyLateAdds(ev *fuzzEvent, name string, log []fuzzLateEntry, adds []fuzzRemoval) []fuzzLateEntry {
 	h.t.Helper()
 	type slot struct {
@@ -368,6 +400,15 @@ func (h *fuzzHarness) applyLateAdds(ev *fuzzEvent, name string, log []fuzzLateEn
 		h.failf("late log: after delivering %s (late adds %v), channel %s's late log %v is shorter than the %d adds the purge keeps", ev.rev, adds, name, actual, kept)
 	}
 	tail := actual[len(actual)-kept:]
+	if h.cfg.Consumers == 1 {
+		want := make([]uint64, 0, kept)
+		for _, a := range adds[len(adds)-kept:] {
+			want = append(want, a.seq)
+		}
+		if !slices.Equal(tail, want) {
+			h.failf("late log: after delivering %s (late adds %v), channel %s's late log ends %v, want %v: one worker caches runs in ticket order", ev.rev, adds, name, tail, want)
+		}
+	}
 	runs := map[uint64][]uint64{}
 	runOf := map[uint64]uint64{}
 	for _, a := range adds {

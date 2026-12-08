@@ -101,14 +101,14 @@ func TestChangesFeedSendsEverySequenceOnce(t *testing.T) {
 		case count == 1:
 		case count == 0:
 			assert.Failf(t, "gap", "%s (sequence %d, channels %v) was never sent", docID, seq, channelsFor(seq))
-		case count == 2 && len(channelsFor(seq)) > 1:
-			// TODO: CBG-6123 - a late sequence can be sent twice to a feed pulling more than one of its channels.
+		case count > 1 && count <= len(channelsFor(seq)):
+			// TODO: CBG-6123 - a late sequence can be sent once per channel to a feed pulling more than one of them.
 			tolerated++
 		default:
 			assert.Failf(t, "duplicate", "%s (sequence %d, channels %v) was sent %d times", docID, seq, channelsFor(seq), count)
 		}
 	}
-	t.Logf("%d of %d documents sent twice to the multi-channel feed (CBG-6123)", tolerated, numDocs)
+	t.Logf("%d of %d documents sent more than once to the multi-channel feed (CBG-6123)", tolerated, numDocs)
 }
 
 // TestLateSequenceSentOnceToMultiChannelFeed reproduces CBG-6123. A late sequence is appended to each channel's late
