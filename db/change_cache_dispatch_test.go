@@ -539,8 +539,12 @@ func TestCutRuns(t *testing.T) {
 			if test.nextSequence != 0 {
 				nextSequence = test.nextSequence
 			}
+			// _cutRun reads the tracker only to time the head run, so any tracker will do.
+			tracker, err := dispatchtracker.NewForTest(1024)
+			require.NoError(t, err)
 			c := &changeCache{
 				runSize:      test.runSize,
+				tracker:      tracker,
 				nextTicket:   firstTicket,
 				nextSequence: nextSequence,
 				_released:    test.released,
@@ -880,9 +884,9 @@ func requireClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	}
 }
 
-// requireAdmissionWaits waits until n ordering holds are waiting for tracker room in admitCond.Wait. admitWaiters is
-// raised before the room check, but a hold keeps c.lock until it is in Wait, so a count read under the lock is of
-// holds in Wait.
+// requireAdmissionWaits waits until n ordering holds are waiting for tracker room in admitCond.Wait now; earlier waits
+// that have ended don't count. admitWaiters is raised before the room check, but a hold keeps c.lock until it is in
+// Wait, and has counted its wait by then, so a count read under the lock is of holds in Wait.
 func requireAdmissionWaits(t *testing.T, c *changeCache, n int32, msg string) {
 	t.Helper()
 	require.EventuallyWithT(t, func(collectT *assert.CollectT) {
@@ -964,6 +968,147 @@ func TestDispatchStopWhileWaiting(t *testing.T) {
 
 	close(hold)
 	requireClosed(t, stopDone, "Stop must return once the worker finishes its run")
+}
+
+// TestDispatchStats covers the dispatch stats with the head run held and a hold waiting for tracker room, and after
+// it is released. The gauges must show the held-up work and return to zero once it is cached, and a wait must count
+// once however often the hold is woken while there is still no room.
+func TestDispatchStats(t *testing.T) {
+	hold := make(chan struct{})
+	tc := heldDispatchCache(t, hold)
+	c := tc.cache
+	stats := c.db.DbStats.Cache()
+	readStats := func() {
+		c.updateStats(tc.ctx)
+	}
+
+	readStats()
+	assert.Zero(t, stats.DispatchRunsInFlight.Value(), "runs in flight before any release")
+	assert.Zero(t, stats.DispatchHeadAge.Value(), "head age with nothing in flight")
+	assert.Zero(t, stats.DispatchAdmissionWaits.Value(), "admission waits before any release")
+
+	holdDone := make(chan struct{})
+	go func() {
+		defer close(holdDone)
+		c.processEntry(tc.ctx, tc.docEntry(1))
+	}()
+	requireAdmissionWaits(t, c, 1, "the hold must wait for room")
+	require.EventuallyWithT(t, func(collectT *assert.CollectT) { assert.Equal(collectT, 1, stats.DispatchWorkersBusy.Value()) },
+		10*time.Second, time.Millisecond, "the worker must be held on the first run")
+
+	readStats()
+	assert.Equal(t, int64(2), stats.DispatchRunsInFlight.Value(), "runs in flight fill the tracker")
+	assert.Equal(t, int64(1), stats.DispatchQueueDepth.Value(), "the second run waits for the held worker")
+	assert.Equal(t, int64(4), stats.DispatchWatermarkLag.Value(), "1-4 released, none cached")
+	// Polled rather than read once: a coarse clock can give the same reading at the cut and at the first read.
+	var firstAge int64
+	require.EventuallyWithT(t, func(collectT *assert.CollectT) {
+		readStats()
+		firstAge = stats.DispatchHeadAge.Value()
+		assert.Positive(collectT, firstAge)
+	}, 10*time.Second, time.Millisecond, "the held head run must have an age")
+	require.EventuallyWithT(t, func(collectT *assert.CollectT) {
+		readStats()
+		assert.Greater(collectT, stats.DispatchHeadAge.Value(), firstAge)
+	}, 10*time.Second, time.Millisecond, "the head age must grow while the head run is held")
+	assert.Equal(t, int64(1), stats.DispatchAdmissionWaits.Value(), "one hold waiting")
+	assert.Zero(t, stats.DispatchAdmissionWaitTime.Value(), "a wait's time is recorded when it ends")
+
+	// Wake the hold while there is still no room: it goes back to waiting, which is still the same wait.
+	for range 10 {
+		c.wakeAdmitWaiters()
+	}
+	assert.Never(t, func() bool { return stats.DispatchAdmissionWaits.Value() != 1 }, 100*time.Millisecond, time.Millisecond,
+		"a hold woken without room must not count another wait")
+
+	close(hold)
+	requireClosed(t, holdDone, "the hold must finish once runs retire")
+	c.WaitForDispatchForTest(t)
+
+	readStats()
+	assert.Zero(t, stats.DispatchRunsInFlight.Value(), "runs in flight once cached")
+	assert.Zero(t, stats.DispatchQueueDepth.Value(), "queue depth once cached")
+	assert.Zero(t, stats.DispatchWatermarkLag.Value(), "watermark lag once cached")
+	assert.Zero(t, stats.DispatchHeadAge.Value(), "head age once cached")
+	assert.Zero(t, stats.DispatchWorkersBusy.Value(), "busy workers once cached")
+	assert.GreaterOrEqual(t, stats.DispatchAdmissionWaits.Value(), int64(1), "the hold can wait again for the last run")
+	assert.Positive(t, stats.DispatchAdmissionWaitTime.Value(), "time spent waiting")
+}
+
+// TestDispatchHeadAgeAfterIdle covers a run cut into an empty tracker, which is the head from its cut, not from the
+// last retire. The cache's clock starts an hour back with the head marked just after, as after an hour idle. The
+// bound is half that hour, far from both the right age and the wrong one, so a coarse clock can't make it flaky.
+func TestDispatchHeadAgeAfterIdle(t *testing.T) {
+	const idle = time.Hour
+	hold := make(chan struct{})
+	tc := startDispatchTestCache(t, 1, nil, func(c *changeCache) {
+		c.headEpoch = time.Now().Add(-idle)
+		c.headSince.Store(1) // nanoseconds since headEpoch: the head last moved just after the start, an hour ago
+		c.SetDispatchRunHookForTest(t, func(uint64) {
+			<-hold
+		})
+	})
+	// Release the held worker before Stop waits for it, should the test fail first.
+	releaseRun := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(releaseRun)
+	c := tc.cache
+	stats := c.db.DbStats.Cache()
+
+	c.processEntry(tc.ctx, tc.docEntry(1))
+	require.EventuallyWithT(t, func(collectT *assert.CollectT) { assert.Equal(collectT, 1, stats.DispatchWorkersBusy.Value()) },
+		10*time.Second, time.Millisecond, "the worker must be held on the run")
+	c.updateStats(tc.ctx)
+	assert.Less(t, stats.DispatchHeadAge.Value(), (idle / 2).Nanoseconds(),
+		"a run cut into an empty tracker is the head from its cut, not from the last retire an hour ago")
+
+	releaseRun()
+	c.WaitForDispatchForTest(t)
+}
+
+// TestDispatchHeadAgeWarning covers the warning for a stuck head run: none while the head is young, one once it has
+// held the watermark past the threshold, and no repeat within the interval.
+func TestDispatchHeadAgeWarning(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelWarn, base.KeyCache)
+	// A long pending wait keeps the background task, which also checks, from warning between the test's own checks.
+	options := DefaultCacheOptions()
+	options.CachePendingSeqMaxWait = time.Hour
+	hold := make(chan struct{})
+	tc := startDispatchTestCache(t, 1, &options, func(c *changeCache) {
+		c.options.DispatchWorkers = 1
+		c.SetDispatchRunHookForTest(t, func(uint64) {
+			<-hold
+		})
+	})
+	// Release the held worker before Stop waits for it, should the test fail first.
+	releaseRun := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(releaseRun)
+	c := tc.cache
+	const warning = "a dispatch worker may be stuck"
+
+	c.processEntry(tc.ctx, tc.docEntry(1))
+	require.EventuallyWithT(t, func(collectT *assert.CollectT) {
+		assert.Equal(collectT, 1, c.db.DbStats.Cache().DispatchWorkersBusy.Value())
+	}, 10*time.Second, time.Millisecond, "the worker must be held on the run")
+	base.AssertLogNotContains(t, warning, func() {
+		c.checkDispatchHeadAge(tc.ctx)
+	})
+
+	// Moving headEpoch back ages the held head run without waiting out the threshold. The worker is held before its
+	// retire, so nothing reads headEpoch without the lock until it is released.
+	func() {
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		c.headEpoch = c.headEpoch.Add(-time.Hour)
+	}()
+	base.AssertLogContains(t, warning, func() {
+		c.checkDispatchHeadAge(tc.ctx)
+	})
+	base.AssertLogNotContains(t, warning, func() {
+		c.checkDispatchHeadAge(tc.ctx)
+	})
+
+	releaseRun()
+	c.WaitForDispatchForTest(t)
 }
 
 // TestLateSequenceCachedBeforeLeavingSkipped covers the order a run handles a late sequence in: it must be in its
@@ -1150,6 +1295,7 @@ func TestDispatchBackpressureManyWriters(t *testing.T) {
 		})
 	})
 	c := tc.cache
+	stats := c.db.DbStats.Cache()
 	channelA := tc.channelCache(t, "A")
 
 	var writers sync.WaitGroup
@@ -1160,8 +1306,9 @@ func TestDispatchBackpressureManyWriters(t *testing.T) {
 			}
 		})
 	}
-	require.EventuallyWithT(t, func(collectT *assert.CollectT) { assert.Positive(collectT, c.admitWaiters.Load()) },
-		10*time.Second, time.Millisecond, "writers must wait for tracker room")
+	require.EventuallyWithT(t, func(collectT *assert.CollectT) {
+		assert.Positive(collectT, stats.DispatchAdmissionWaits.Value())
+	}, 10*time.Second, time.Millisecond, "writers must wait for tracker room")
 	close(hold)
 	writersDone := make(chan struct{})
 	go func() {
@@ -1175,6 +1322,8 @@ func TestDispatchBackpressureManyWriters(t *testing.T) {
 	numPending, _ := c.DispatchStateForTest(t)
 	assert.Zero(t, numPending, "nothing left in pending")
 	assert.Zero(t, c.skippedSeqs.getOldest(), "nothing skipped")
+	// The first wait started before the head run was released, so it lasted at least until then.
+	assert.Positive(t, stats.DispatchAdmissionWaitTime.Value(), "time spent waiting for room")
 	_, entries := channelA.GetCachedChanges(ChangesOptions{})
 	require.NotEmpty(t, entries)
 	for i, e := range entries {

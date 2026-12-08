@@ -1426,6 +1426,9 @@ func dbcOptionsFromConfig(ctx context.Context, sc *ServerContext, config *DbConf
 			if lwm := config.CacheConfig.ChannelCacheConfig.LowWatermarkPercent; lwm != nil && *lwm > 0 {
 				cacheOptions.CompactLowWatermarkPercent = *lwm
 			}
+			if workers := config.CacheConfig.ChannelCacheConfig.DispatchWorkers; workers != nil {
+				cacheOptions.DispatchWorkers = *workers
+			}
 		}
 		if config.CacheConfig.RevCacheConfig != nil {
 			if config.CacheConfig.RevCacheConfig.MaxItemCount != nil {

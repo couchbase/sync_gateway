@@ -505,6 +505,20 @@ type CacheStats struct {
 	ChannelCacheBypassCount *SgwIntStat `json:"chan_cache_bypass_count"`
 	// The number of changes not added to a channel cache because they were older than the earliest sequence the cache covers. These changes are served from a query instead.
 	ChannelCachePrunedOnInsert *SgwIntStat `json:"chan_cache_pruned_on_insert"`
+	// The number of batches of sequences released for caching that changes feeds can't see yet: not yet added to the channel caches, or added but behind an earlier batch that hasn't been.
+	DispatchRunsInFlight *SgwIntStat `json:"dispatch_runs_in_flight"`
+	// The number of batches of sequences waiting for a worker to add them to the channel caches.
+	DispatchQueueDepth *SgwIntStat `json:"dispatch_queue_depth"`
+	// How far the highest sequence available to changes feeds trails the highest sequence released for caching.
+	DispatchWatermarkLag *SgwIntStat `json:"dispatch_watermark_lag"`
+	// How long the oldest batch not yet added to the channel caches has been holding back changes feeds.
+	DispatchHeadAge *SgwIntStat `json:"dispatch_head_age"`
+	// The number of workers adding a batch of sequences to the channel caches.
+	DispatchWorkersBusy *SgwIntStat `json:"dispatch_workers_busy"`
+	// The total number of times releasing sequences for caching waited for room, because max_runs_in_flight batches were already in flight.
+	DispatchAdmissionWaits *SgwIntStat `json:"dispatch_admission_waits"`
+	// The total time spent waiting for room to release sequences for caching.
+	DispatchAdmissionWaitTime *SgwIntStat `json:"dispatch_admission_wait_time"`
 	// The total number of channel caches added.
 	//
 	// The metric doesn't decrease when a channel is removed. That is, it is similar to chan_cache_num_channels but doesn’t track removals.
@@ -1560,6 +1574,34 @@ func (d *DbStats) initCacheStats() error {
 	if err != nil {
 		return err
 	}
+	resUtil.DispatchRunsInFlight, err = NewIntStat(SubsystemCacheKey, "dispatch_runs_in_flight", StatUnitNoUnits, DispatchRunsInFlightDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	if err != nil {
+		return err
+	}
+	resUtil.DispatchQueueDepth, err = NewIntStat(SubsystemCacheKey, "dispatch_queue_depth", StatUnitNoUnits, DispatchQueueDepthDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	if err != nil {
+		return err
+	}
+	resUtil.DispatchWatermarkLag, err = NewIntStat(SubsystemCacheKey, "dispatch_watermark_lag", StatUnitNoUnits, DispatchWatermarkLagDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	if err != nil {
+		return err
+	}
+	resUtil.DispatchHeadAge, err = NewIntStat(SubsystemCacheKey, "dispatch_head_age", StatUnitNanoseconds, DispatchHeadAgeDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	if err != nil {
+		return err
+	}
+	resUtil.DispatchWorkersBusy, err = NewIntStat(SubsystemCacheKey, "dispatch_workers_busy", StatUnitNoUnits, DispatchWorkersBusyDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	if err != nil {
+		return err
+	}
+	resUtil.DispatchAdmissionWaits, err = NewIntStat(SubsystemCacheKey, "dispatch_admission_waits", StatUnitNoUnits, DispatchAdmissionWaitsDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
+	if err != nil {
+		return err
+	}
+	resUtil.DispatchAdmissionWaitTime, err = NewIntStat(SubsystemCacheKey, "dispatch_admission_wait_time", StatUnitNanoseconds, DispatchAdmissionWaitTimeDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
+	if err != nil {
+		return err
+	}
 	resUtil.ChannelCacheChannelsAdded, err = NewIntStat(SubsystemCacheKey, "chan_cache_channels_added", StatUnitNoUnits, ChanCacheChannelsAddedDesc, StatAddedVersion3dot0dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.CounterValue, 0)
 	if err != nil {
 		return err
@@ -1694,6 +1736,13 @@ func (d *DbStats) unregisterCacheStats() {
 	prometheus.Unregister(d.CacheStats.ChannelCacheRevsActive)
 	prometheus.Unregister(d.CacheStats.ChannelCacheBypassCount)
 	prometheus.Unregister(d.CacheStats.ChannelCachePrunedOnInsert)
+	prometheus.Unregister(d.CacheStats.DispatchRunsInFlight)
+	prometheus.Unregister(d.CacheStats.DispatchQueueDepth)
+	prometheus.Unregister(d.CacheStats.DispatchWatermarkLag)
+	prometheus.Unregister(d.CacheStats.DispatchHeadAge)
+	prometheus.Unregister(d.CacheStats.DispatchWorkersBusy)
+	prometheus.Unregister(d.CacheStats.DispatchAdmissionWaits)
+	prometheus.Unregister(d.CacheStats.DispatchAdmissionWaitTime)
 	prometheus.Unregister(d.CacheStats.ChannelCacheChannelsAdded)
 	prometheus.Unregister(d.CacheStats.ChannelCacheChannelsEvictedInactive)
 	prometheus.Unregister(d.CacheStats.ChannelCacheChannelsEvictedNRU)

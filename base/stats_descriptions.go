@@ -93,6 +93,20 @@ const (
 	ChanCacheBypassCountDesc    = "The total number of transient bypass channel caches created to serve requests when the channel cache was at capacity."
 	ChanCachePrunedOnInsertDesc = "The number of changes not added to a channel cache because they were older than the earliest sequence the cache covers. These changes are served from a query instead."
 
+	DispatchRunsInFlightDesc = "The number of batches of sequences released for caching that changes feeds can't see yet. A batch is counted until it and every batch released before it have been added to the channel caches, so it can include batches already added that wait behind an earlier one. When this reaches max_runs_in_flight, caching waits for room, which holds back the incoming changes."
+
+	DispatchQueueDepthDesc = "The number of batches of sequences waiting for a worker to add them to the channel caches."
+
+	DispatchWatermarkLagDesc = "How far the highest sequence available to changes feeds trails the highest sequence released for caching, in sequences."
+
+	DispatchHeadAgeDesc = "How long the oldest batch of sequences not yet added to the channel caches has been holding back changes feeds. Zero when every released batch has been cached."
+
+	DispatchWorkersBusyDesc = "The number of workers adding a batch of sequences to the channel caches."
+
+	DispatchAdmissionWaitsDesc = "The total number of times releasing sequences for caching waited for room, because max_runs_in_flight batches were already in flight."
+
+	DispatchAdmissionWaitTimeDesc = "The total time spent waiting for room to release sequences for caching. This metric can be used with dispatch_admission_waits to monitor how long caching holds back the incoming changes."
+
 	ChanCacheChannelsAddedDesc = "The total number of channel caches added. The metric doesn't decrease when a channel is removed. That is, it is similar to chan_cache_num_channels but doesn't track removals."
 
 	ChanCacheChannelsEvictedInactiveDesc = "The total number of channel cache channels evicted due to inactivity."
