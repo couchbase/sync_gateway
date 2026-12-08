@@ -297,10 +297,14 @@ const (
 
 var revSendPaths = []revSendPath{revSendFullRev, revSendCacheMiss, revSendCacheHit}
 
-// skipIfUnsupported skips a delta path on CE, which has no delta sync.
+// skipIfUnsupported skips a delta path on CE, which has no delta sync, and a cache hit when the rev cache that holds
+// deltas is disabled.
 func (p revSendPath) skipIfUnsupported(t *testing.T) {
 	if p.deltas() && !base.IsEnterpriseEdition() {
 		t.Skip("Delta sync only supported in EE")
+	}
+	if p == revSendCacheHit && base.TestDisableRevCache() {
+		t.Skip("Delta cache hit requires the rev cache")
 	}
 }
 
