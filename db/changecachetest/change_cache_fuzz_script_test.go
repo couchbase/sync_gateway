@@ -126,7 +126,7 @@ func (c opCode) String() string {
 // fuzzConfig is the decoded config header. Every field round-trips through the builder when it is within
 // the range its byte decodes to.
 type fuzzConfig struct {
-	Consumers       int // RESERVED
+	Consumers       int // Dispatch workers, 1-8.
 	RunSize         int
 	TrackerCapacity int
 	PendingMaxNum   int
