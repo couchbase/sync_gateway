@@ -157,6 +157,8 @@ func (rt *RestTester) WaitForChangesWithOptions(numChangesExpected int, options 
 		if !AssertStatus(c, response, http.StatusOK) {
 			return
 		}
+		// reset so fields this response omits are not left over from an earlier attempt
+		changes = nil
 		if !assert.NoError(c, base.JSONUnmarshal(response.Body.Bytes(), &changes), "Could not unmarshal %s", response.BodyString()) {
 			return
 		}

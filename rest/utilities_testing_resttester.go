@@ -520,6 +520,8 @@ func waitForBackgroundManagerState[T backgroundManagerResponse](rt *RestTester, 
 		if !assert.Equal(c, http.StatusOK, resp.Code) {
 			return
 		}
+		// reset so fields this response omits are not left over from an earlier attempt
+		response = *new(T)
 		if !assert.NoError(c, base.JSONUnmarshal(resp.BodyBytes(), &response)) {
 			return
 		}

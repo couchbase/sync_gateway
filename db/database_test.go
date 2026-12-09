@@ -3810,6 +3810,28 @@ func Test_updateAllPrincipalsSequences(t *testing.T) {
 	}
 }
 
+// requireInvalidPrincipalSequence requires the stored principal doc at key to have invalSeq as its channel_inval_seq for
+// collection. It reads the raw doc because loading it through the authenticator rebuilds its channels and clears the inval seq.
+func requireInvalidPrincipalSequence(t testing.TB, db *Database, collection *DatabaseCollection, key, name string, invalSeq uint64) {
+	t.Helper()
+	var princ struct {
+		Name             string                                       `json:"name"`
+		ChannelInvalSeq  uint64                                       `json:"channel_inval_seq"`
+		CollectionAccess map[string]map[string]*auth.CollectionAccess `json:"collection_access"`
+	}
+	raw, _, err := db.MetadataStore.GetRaw(base.TestCtx(t), key)
+	require.NoError(t, err)
+	require.NoError(t, base.JSONUnmarshal(raw, &princ))
+	require.Equal(t, name, princ.Name)
+	actual := princ.ChannelInvalSeq
+	if !collection.IsDefaultCollection() {
+		collectionAccess := princ.CollectionAccess[collection.ScopeName][collection.Name]
+		require.NotNil(t, collectionAccess, "%s has no collection_access for %s.%s", name, collection.ScopeName, collection.Name)
+		actual = collectionAccess.ChannelInvalSeq
+	}
+	assert.Equal(t, invalSeq, actual, "channel_inval_seq for %s", name)
+}
+
 func Test_invalidateAllPrincipalsCache(t *testing.T) {
 	base.LongRunningTest(t)
 
@@ -3850,65 +3872,11 @@ func Test_invalidateAllPrincipalsCache(t *testing.T) {
 	require.NoError(t, db.invalidateAllPrincipals(ctx, base.ScopeAndCollectionNames{sgbucket.DataStoreNameImpl{Scope: collection.ScopeName, Collection: collection.Name}}, endSeq))
 	db.WaitForPendingChanges(t)
 
-	if base.TestsUseNamedCollections() {
-		dataStoreName := collection.dataStore.GetName()
-		var scopeName, collectionName string
-		// Format: sg_int_0_1671048846916047000.sg_test_0.sg_test_0
-		dataStoreNameSlice := strings.Split(dataStoreName, ".")
-		require.Len(t, dataStoreNameSlice, 3)
-		scopeName, collectionName = dataStoreNameSlice[1], dataStoreNameSlice[2]
-
-		// Example of Raw response when named collection is used
-		// Role {"name":"role0","all_channels":null,"sequence":1,
-		// "collection_access": {"sg_test_0": {"sg_test_2": {"admin_channels":{"ABC":1},"all_channels":{"ABC":1,"!":1},"channel_inval_seq":15}}}}
-		type Collection struct {
-			ChannelInvalSeq uint64 `json:"channel_inval_seq,omitempty"`
-		}
-		type invalPric struct {
-			Name             string                           `json:"name,omitempty"`
-			CollectionAccess map[string]map[string]Collection `json:"collection_access,omitempty"`
-		}
-
-		var invalPrinc invalPric
-		for i := range 1 {
-			raw, _, err := db.MetadataStore.GetRaw(ctx, db.MetadataKeys.RoleKey(fmt.Sprintf("role%d", i)))
-			assert.NoError(t, err)
-			require.NoError(t, json.Unmarshal(raw, &invalPrinc))
-			fmt.Printf("raw=%s invalPrinc: %#+v\n", raw, invalPrinc)
-			assert.Equal(t, int(endSeq), int(invalPrinc.CollectionAccess[scopeName][collectionName].ChannelInvalSeq))
-			assert.Equal(t, fmt.Sprintf("role%d", i), invalPrinc.Name)
-
-			raw, _, err = db.MetadataStore.GetRaw(ctx, db.MetadataKeys.UserKey(fmt.Sprintf("user%d", i)))
-			require.NoError(t, err)
-			err = json.Unmarshal(raw, &invalPrinc)
-			assert.NoError(t, err)
-			assert.Equal(t, endSeq, invalPrinc.CollectionAccess[scopeName][collectionName].ChannelInvalSeq)
-			assert.Equal(t, fmt.Sprintf("user%d", i), invalPrinc.Name)
-		}
-	} else {
-		// Example of Raw response when default collection is used
-		// Role {"name":"role0","admin_channels":{"ABC":1},"all_channels":{"!":1,"ABC":1},"sequence":1,"channel_inval_seq":15}
-		type invalPric struct {
-			Name            string `json:"name,omitempty"`
-			ChannelInvalSeq uint64 `json:"channel_inval_seq,omitempty"`
-		}
-
-		var invalPrinc invalPric
-		for i := range 1 {
-			raw, _, err := db.MetadataStore.GetRaw(ctx, db.MetadataKeys.RoleKey(fmt.Sprintf("role%d", i)))
-			assert.NoError(t, err)
-			err = json.Unmarshal(raw, &invalPrinc)
-			assert.NoError(t, err)
-			assert.Equal(t, endSeq, invalPrinc.ChannelInvalSeq)
-			assert.Equal(t, fmt.Sprintf("role%d", i), invalPrinc.Name)
-
-			raw, _, err = db.MetadataStore.GetRaw(ctx, db.MetadataKeys.UserKey(fmt.Sprintf("user%d", i)))
-			assert.NoError(t, err)
-			err = json.Unmarshal(raw, &invalPrinc)
-			assert.NoError(t, err)
-			assert.Equal(t, endSeq, invalPrinc.ChannelInvalSeq)
-			assert.Equal(t, fmt.Sprintf("user%d", i), invalPrinc.Name)
-		}
+	for i := range 5 {
+		roleName := fmt.Sprintf("role%d", i)
+		requireInvalidPrincipalSequence(t, db, collection, db.MetadataKeys.RoleKey(roleName), roleName, endSeq)
+		userName := fmt.Sprintf("user%d", i)
+		requireInvalidPrincipalSequence(t, db, collection, db.MetadataKeys.UserKey(userName), userName, endSeq)
 	}
 }
 

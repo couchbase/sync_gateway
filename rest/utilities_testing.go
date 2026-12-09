@@ -2435,7 +2435,6 @@ func (rt *RestTester) getCollectionsForBLIP() []string {
 // ReadContinuousChanges reads the output continuous changes feed rest response into slice of ChangeEntry
 func (rt *RestTester) ReadContinuousChanges(response *TestResponse) []db.ChangeEntry {
 	rt.TB().Helper()
-	var change db.ChangeEntry
 	changes := make([]db.ChangeEntry, 0)
 	reader := bufio.NewReader(response.Body)
 	for {
@@ -2447,6 +2446,7 @@ func (rt *RestTester) ReadContinuousChanges(response *TestResponse) []db.ChangeE
 		require.NoError(rt.TB(), readError)
 		entry = bytes.TrimSpace(entry)
 		if len(entry) > 0 {
+			var change db.ChangeEntry
 			require.NoError(rt.TB(), base.JSONUnmarshal(entry, &change))
 			changes = append(changes, change)
 			log.Printf("Got change ==> %v", change)
