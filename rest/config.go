@@ -1965,7 +1965,7 @@ func (sc *ServerContext) _handleInvalidDatabaseConfig(ctx context.Context, bucke
 	sc._removeDatabase(ctx, cnf.Name)
 }
 
-func (sc *ServerContext) bucketNameFromDbName(ctx context.Context, dbName string) (bucketName string, found bool) {
+func (sc *ServerContext) bucketNameFromDbName(ctx context.Context, dbName string) (bucketName string, found bool, err error) {
 	// Minimal representation of config struct to be tolerant of invalid database configurations where we still need to find a database name
 	// see if we find the database in-memory first, otherwise fall back to scanning buckets for db configs
 	sc._databasesLock.RLock()
@@ -1973,21 +1973,26 @@ func (sc *ServerContext) bucketNameFromDbName(ctx context.Context, dbName string
 	sc._databasesLock.RUnlock()
 
 	if ok {
-		return dbc.Bucket.GetName(), true
+		return dbc.Bucket.GetName(), true, nil
 	}
 
 	if sc.BootstrapContext.Connection == nil {
-		return "", false
+		return "", false, nil
 	}
 	// To search for database with the specified name, need to iterate over all buckets:
 	//   - look for dbName-scoped config file
 	//   - fetch default config file (backward compatibility, check internal DB name)
 
 	cfgDbName := &dbConfigNameOnly{}
+	var lookupErr error
 	callback := func(bucket string) (exit bool, err error) {
 		_, err = sc.BootstrapContext.GetConfigName(ctx, bucket, sc.Config.Bootstrap.ConfigGroupID, dbName, cfgDbName)
-		if err != nil && !base.IsDocNotFoundError(err) {
-			return true, err
+		if err != nil {
+			// Keep scanning, because another bucket can still hold the config.
+			if !base.IsDocNotFoundError(err) && lookupErr == nil {
+				lookupErr = err
+			}
+			return false, nil
 		}
 		if dbName == cfgDbName.Name {
 			bucketName = bucket
@@ -1995,17 +2000,14 @@ func (sc *ServerContext) bucketNameFromDbName(ctx context.Context, dbName string
 		}
 		return false, nil
 	}
-	err := sc.findBucketWithCallback(ctx, callback)
+	err = sc.findBucketWithCallback(ctx, callback)
+	if errors.Is(err, base.ErrNotFound) {
+		return "", false, lookupErr
+	}
 	if err != nil {
-		if !base.IsDocNotFoundError(err) {
-			base.WarnfCtx(ctx, "Error finding bucket for database %s, treating it as not found: %v", base.MD(dbName), err)
-		}
-		return "", false
+		return "", false, err
 	}
-	if bucketName == "" {
-		return "", false
-	}
-	return bucketName, true
+	return bucketName, true, nil
 }
 
 // GetBucketNames returns a slice of the bucket names associated with the server context

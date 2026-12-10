@@ -479,7 +479,10 @@ func (h *handler) validateAndWriteHeaders(method handlerMethod, accessPermission
 						base.InfofCtx(h.ctx(), base.KeyHTTP, "Error trying to get db %s: %v", base.MD(keyspaceDb), err)
 						return err
 					}
-					bucketName, _ = h.server.bucketNameFromDbName(h.ctx(), keyspaceDb)
+					bucketName, _, err = h.server.bucketNameFromDbName(h.ctx(), keyspaceDb)
+					if err != nil {
+						base.WarnfCtx(h.ctx(), "Error finding bucket for database %s: %v", base.MD(keyspaceDb), err)
+					}
 				}
 			} else {
 				return err

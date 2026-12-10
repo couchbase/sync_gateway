@@ -1624,28 +1624,29 @@ func (h *handler) handleDeleteDB() error {
 	h.assertAdminOnly()
 	dbName := h.PathVar("db")
 
-	var bucket string
-	var found bool
-
 	if h.server.persistentConfig {
-		bucket, found = h.server.bucketNameFromDbName(h.ctx(), dbName)
-		// the db config is not found in any of the buckets
-		if !found {
-			return base.HTTPErrorf(http.StatusNotFound, "no such database %q", dbName)
+		bucket, found, err := h.server.bucketNameFromDbName(h.ctx(), dbName)
+		if err != nil {
+			return base.HTTPErrorf(http.StatusInternalServerError, "couldn't find bucket for database %q: %s", base.MD(dbName), err.Error())
 		}
-		err := h.server.BootstrapContext.DeleteConfig(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbName)
+		// A peer delete and a config poller unload can remove the database after routing found it.
+		if !found {
+			return base.HTTPErrorf(http.StatusNotFound, "no such database %q", base.MD(dbName))
+		}
+		err = h.server.BootstrapContext.DeleteConfig(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbName)
 		// A not found error means another node removed the database from the registry before this node's config poller removed it.
 		if err != nil && !base.IsDocNotFoundError(err) {
 			return base.HTTPErrorf(http.StatusInternalServerError, "couldn't remove database %q from bucket %q: %s", base.MD(dbName), base.MD(bucket), err.Error())
 		}
-		h.server.RemoveDatabase(h.ctx(), dbName, fmt.Sprintf("called from %s", h.rq.URL)) // unhandled 404 to allow broken config deletion (CBG-2420)
+		// Ignore the result, so that a config that never loaded on this node can still be deleted.
+		h.server.RemoveDatabase(h.ctx(), dbName, fmt.Sprintf("called from %s", h.rq.URL))
 		h.writeRawJSON([]byte("{}"))
 		base.Audit(h.ctx(), base.AuditIDDeleteDatabase, nil)
 		return nil
 	}
 
 	if !h.server.RemoveDatabase(h.ctx(), dbName, fmt.Sprintf("called from %s", h.rq.URL)) {
-		return base.HTTPErrorf(http.StatusNotFound, "no such database %q", dbName)
+		return base.HTTPErrorf(http.StatusNotFound, "no such database %q", base.MD(dbName))
 	}
 	h.writeRawJSON([]byte("{}"))
 	base.Audit(h.ctx(), base.AuditIDDeleteDatabase, nil)

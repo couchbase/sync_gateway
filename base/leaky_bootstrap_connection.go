@@ -25,6 +25,10 @@ type LeakyBootstrapConnectionConfig struct {
 	BeforeDeleteMetadataDocument func(bucket, key string)
 	// AfterDeleteMetadataDocument runs after DeleteMetadataDocument, to simulate a concurrent writer.
 	AfterDeleteMetadataDocument func(bucket, key string)
+	// BeforeGetMetadataDocument runs before GetMetadataDocument. A non-nil error is returned in place of the read.
+	BeforeGetMetadataDocument func(bucket, key string) error
+	// AfterGetConfigBuckets runs after GetConfigBuckets, and its result replaces the bucket list.
+	AfterGetConfigBuckets func(buckets []string) []string
 }
 
 // NewLeakyBootstrapConnection creates a wrapper around a BootstrapConnection to support forced errors.
@@ -49,4 +53,21 @@ func (c *LeakyBootstrapConnection) DeleteMetadataDocument(ctx context.Context, b
 		c.config.AfterDeleteMetadataDocument(bucket, key)
 	}
 	return err
+}
+
+func (c *LeakyBootstrapConnection) GetMetadataDocument(ctx context.Context, bucket, key string, valuePtr any) (uint64, error) {
+	if c.config.BeforeGetMetadataDocument != nil {
+		if err := c.config.BeforeGetMetadataDocument(bucket, key); err != nil {
+			return 0, err
+		}
+	}
+	return c.BootstrapConnection.GetMetadataDocument(ctx, bucket, key, valuePtr)
+}
+
+func (c *LeakyBootstrapConnection) GetConfigBuckets(ctx context.Context) ([]string, error) {
+	buckets, err := c.BootstrapConnection.GetConfigBuckets(ctx)
+	if err != nil || c.config.AfterGetConfigBuckets == nil {
+		return buckets, err
+	}
+	return c.config.AfterGetConfigBuckets(buckets), nil
 }
