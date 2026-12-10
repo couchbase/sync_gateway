@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +72,27 @@ func (cr ChangesResults) GetChangeEntry(t testing.TB, docID string) db.ChangeEnt
 	}
 	require.Lenf(t, matches, 1, "Expected exactly one entry for DocID %q in results %s", docID, cr.Summary())
 	return matches[0]
+}
+
+// IsSent reports whether the results send docID, rather than revoke it.
+func (cr ChangesResults) IsSent(docID string) bool {
+	return slices.ContainsFunc(cr.Results, func(entry db.ChangeEntry) bool { return entry.ID == docID && !entry.Revoked })
+}
+
+// IsRevoked reports whether the results revoke docID.
+func (cr ChangesResults) IsRevoked(docID string) bool {
+	return slices.ContainsFunc(cr.Results, func(entry db.ChangeEntry) bool { return entry.ID == docID && entry.Revoked })
+}
+
+// RevokedDocIDs returns the IDs of the docs the results revoke, in feed order.
+func (cr ChangesResults) RevokedDocIDs() []string {
+	var docIDs []string
+	for _, entry := range cr.Results {
+		if entry.Revoked {
+			docIDs = append(docIDs, entry.ID)
+		}
+	}
+	return docIDs
 }
 
 func (cr ChangesResults) Summary() string {

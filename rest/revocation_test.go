@@ -1000,6 +1000,421 @@ func TestRevocationLimitWithGrantAtSameSequenceAndSkippedSequence(t *testing.T) 
 	changes.GetChangeEntry(t, "doc-4")
 }
 
+// newRevocationGapConfig returns a RestTester config whose cache keeps a gap pending until the test fills it. Its sync
+// function grants doc.channels to doc.accessUser when that is set, and otherwise puts the doc in doc.channels.
+func newRevocationGapConfig() *RestTesterConfig {
+	return &RestTesterConfig{
+		SyncFn: `function(doc) {
+			if (doc.accessUser) {
+				access(doc.accessUser, doc.channels);
+			} else {
+				channel(doc.channels);
+			}
+		}`,
+		DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
+			CacheConfig: &CacheConfig{
+				ChannelCacheConfig: &ChannelCacheConfig{MaxWaitPending: new(uint32(60_000))},
+			},
+		}},
+	}
+}
+
+// allocateGap allocates a sequence without writing it, so the cache stops below it until fillGap.
+func allocateGap(rt *RestTester) uint64 {
+	t := rt.TB()
+	t.Helper()
+	gapSeq, err := db.AllocateTestSequence(rt.Context(), rt.GetDatabase())
+	require.NoError(t, err)
+	return gapSeq
+}
+
+// requirePendingBehindGap waits until numPending sequences are pending behind gapSeq, with the cache stopped just
+// below it.
+func requirePendingBehindGap(rt *RestTester, gapSeq uint64, numPending int) {
+	t := rt.TB()
+	t.Helper()
+	changeCache := rt.GetDatabase().ChangeCacheForTest(t)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		pending, _ := changeCache.DispatchStateForTest(t)
+		assert.Equal(c, numPending, pending, "sequences pending behind gap %d", gapSeq)
+	}, 10*time.Second, time.Millisecond)
+	require.Equal(t, gapSeq-1, rt.GetDatabase().ChannelCacheForTest(t).GetHighCacheSequence())
+}
+
+// fillGap writes gapSeq as a doc in a channel no test user can see, and waits for the cache to catch up past it.
+func fillGap(rt *RestTester, gapSeq uint64) {
+	t := rt.TB()
+	t.Helper()
+	collection, _ := rt.GetSingleTestDatabaseCollection()
+	db.WriteDirect(t, collection, []string{"gapChannel"}, gapSeq)
+	rt.WaitForPendingChanges()
+}
+
+// readUntilEmpty reads the user's changes feed with revocations from cr.Last_Seq, limit entries per request, until a
+// request returns nothing. It appends the entries to cr.Results, moves cr.Last_Seq on, and returns how many it read.
+func (cr *ChangesResults) readUntilEmpty(rt *RestTester, username string, limit int) int {
+	t := rt.TB()
+	t.Helper()
+	const maxPages = 20
+	numEntries := 0
+	for page, more := 0, true; more; page++ {
+		require.Less(t, page, maxPages, "changes feed did not end, last since %s", cr.Last_Seq)
+		uri := "/{{.keyspace}}/_changes?revocations=true&since=" + cr.Last_Seq.String()
+		if limit > 0 {
+			uri += fmt.Sprintf("&limit=%d", limit)
+		}
+		changes := rt.GetChanges(uri, username)
+		cr.Results = append(cr.Results, changes.Results...)
+		cr.Last_Seq = changes.Last_Seq
+		numEntries += len(changes.Results)
+		more = len(changes.Results) > 0
+	}
+	return numEntries
+}
+
+// requireBackfillAfterPendingAccessSwap moves the user from channel A to channel B with swapAccess while the change
+// cache is still below the swap's sequence, and checks the user still gets channel B's backfill. The changes request
+// made before the cache catches up finds B's grant past the cached sequence and defers B's backfill, so it must not
+// send A's revocation either: that would move since to the swap's sequence, after which B is only read from above the
+// revoked doc's sequence.
+func requireBackfillAfterPendingAccessSwap(rt *RestTester, username string, swapAccess func()) {
+	t := rt.TB()
+	t.Helper()
+	// b1 is below a1, so only a backfill can send it once since is past a1.
+	_ = rt.PutDoc("b1", `{"channels": "B"}`)
+	_ = rt.PutDoc("a1", `{"channels": "A"}`)
+	rt.WaitForPendingChanges()
+	var changes ChangesResults
+	changes.readUntilEmpty(rt, username, 0)
+	require.True(t, changes.IsSent("a1"))
+
+	gapSeq := allocateGap(rt)
+	swapAccess()
+	requirePendingBehindGap(rt, gapSeq, 1)
+	changes.readUntilEmpty(rt, username, 0)
+	fillGap(rt, gapSeq)
+	changes.readUntilEmpty(rt, username, 0)
+
+	assert.True(t, changes.IsRevoked("a1"), "a1 must be revoked once the user loses A")
+	assert.True(t, changes.IsSent("b1"), "b1 must be backfilled once the user gains B, last since %s", changes.Last_Seq)
+}
+
+// TestRoleChannelSwapPastCachedSequenceBackfillsGrantedChannel swaps a role's admin channels from A to B in one
+// update while the update is past the cached sequence.
+func TestRoleChannelSwapPastCachedSequenceBackfillsGrantedChannel(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username, roleName = "user", "role"
+	resp := rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_role/"+roleName, GetRolePayload(t, "", rt.GetSingleDataStore(), []string{"A"}))
+	RequireStatus(t, resp, http.StatusCreated)
+	rt.CreateUser(username, nil, roleName)
+
+	requireBackfillAfterPendingAccessSwap(rt, username, func() {
+		resp := rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_role/"+roleName, GetRolePayload(t, "", rt.GetSingleDataStore(), []string{"B"}))
+		RequireStatus(t, resp, http.StatusOK)
+	})
+}
+
+// TestAccessGrantSwapPastCachedSequenceBackfillsGrantedChannel swaps the user from A to B with one write of a doc
+// whose sync function calls access(), so the grant and the revocation are at that doc's sequence, past the cached
+// sequence.
+func TestAccessGrantSwapPastCachedSequenceBackfillsGrantedChannel(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username = "user"
+	rt.CreateUser(username, nil)
+	grantsVersion := rt.PutDoc("grants", `{"accessUser": "`+username+`", "channels": "A"}`)
+
+	requireBackfillAfterPendingAccessSwap(rt, username, func() {
+		_ = rt.UpdateDoc("grants", grantsVersion, `{"accessUser": "`+username+`", "channels": "B"}`)
+	})
+}
+
+// TestRevocationPastCachedSequenceKeepsRetainedChannelChanges revokes A from a user who keeps C, while the revocation
+// is past the cached sequence. The sequences are:
+//
+//	#1 user with A and C, #2 a1 in A, #3 gap, #4 c1 in C, #5 user loses A
+//
+// The gap stops the cache at #2. Sending a1's revocation then, as 5:2, would move since to 5:2. Once the gap fills,
+// C would be read from after #4, as its grant is older than the revocation, so c1 would never be sent.
+func TestRevocationPastCachedSequenceKeepsRetainedChannelChanges(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username = "user"
+	rt.CreateUser(username, []string{"A", "C"})
+	_ = rt.PutDoc("a1", `{"channels": "A"}`)
+	rt.WaitForPendingChanges()
+	var changes ChangesResults
+	changes.readUntilEmpty(rt, username, 0)
+	require.True(t, changes.IsSent("a1"))
+
+	gapSeq := allocateGap(rt)
+	_ = rt.PutDoc("c1", `{"channels": "C"}`)
+	rt.SetUserChannels(username, "C")
+	requirePendingBehindGap(rt, gapSeq, 2)
+	changes.readUntilEmpty(rt, username, 0)
+	fillGap(rt, gapSeq)
+	changes.readUntilEmpty(rt, username, 0)
+
+	assert.True(t, changes.IsRevoked("a1"), "a1 must be revoked once the user loses A")
+	assert.True(t, changes.IsSent("c1"), "c1 must be sent, as the user keeps C, last since %s", changes.Last_Seq)
+}
+
+// TestRevocationSentForDocUpdatedPastCachedSequence revokes A at a sequence the cache has reached, from a doc whose
+// latest update hasn't been cached yet. The sequences are:
+//
+//	#1 user with A, #2 a1 in A, #3 user loses A, #4 gap, #5 a1 updated, still in A
+//
+// The revocation feed reads the bucket rather than the cache, so a1's revocation comes back as 3:5, past the cached
+// sequence #3. It must still be sent: the revocation itself is cached, and only revocations past the cached sequence
+// wait for it.
+func TestRevocationSentForDocUpdatedPastCachedSequence(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username = "user"
+	rt.CreateUser(username, []string{"A"})
+	a1Version := rt.PutDoc("a1", `{"channels": "A"}`)
+	rt.WaitForPendingChanges()
+	changes := rt.GetChanges("/{{.keyspace}}/_changes?revocations=true", username)
+	changes.GetChangeEntry(t, "a1")
+
+	rt.SetUserChannels(username)
+	rt.WaitForPendingChanges()
+
+	gapSeq := allocateGap(rt)
+	_ = rt.UpdateDoc("a1", a1Version, `{"channels": "A"}`)
+	requirePendingBehindGap(rt, gapSeq, 1)
+
+	changes = rt.GetChanges("/{{.keyspace}}/_changes?revocations=true&since="+changes.Last_Seq.String(), username)
+	revocation := changes.GetChangeEntry(t, "a1")
+	assert.True(t, revocation.Revoked, "a1 must be revoked")
+	assert.Equal(t, "3:5", revocation.Seq.String())
+}
+
+// TestDeferredRevocationOneShotChanges checks that a one-shot changes request holds back a revocation past the
+// cached sequence, and that the next request sends it once the gap fills. The sequences are:
+//
+//	#1 user with A, #2 a1 in A, #3 gap, #4 user loses A
+func TestDeferredRevocationOneShotChanges(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username = "user"
+	rt.CreateUser(username, []string{"A"})
+	_ = rt.PutDoc("a1", `{"channels": "A"}`)
+	rt.WaitForPendingChanges()
+	var changes ChangesResults
+	changes.readUntilEmpty(rt, username, 0)
+	require.True(t, changes.IsSent("a1"))
+
+	gapSeq := allocateGap(rt)
+	rt.SetUserChannels(username)
+	requirePendingBehindGap(rt, gapSeq, 1)
+	require.Zero(t, changes.readUntilEmpty(rt, username, 0), "the revocation is held back while the cache is below it")
+
+	fillGap(rt, gapSeq)
+	changes.readUntilEmpty(rt, username, 0)
+	assert.True(t, changes.IsRevoked("a1"), "a1 must be revoked once the cache passes the revocation")
+}
+
+// TestDeferredRevocationSentAfterGapSkipped revokes A while the revocation is past the cached sequence, and the gap
+// is then skipped instead of filled. The sequences are:
+//
+//	#1 user with A, #2 a1 in A, #3 gap, #4 user loses A, #5 and #6 docs the user can't see
+//
+// #6 takes the pending count over max_num_pending, so #3 is skipped and the cache moves to #6.
+func TestDeferredRevocationSentAfterGapSkipped(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rtConfig := newRevocationGapConfig()
+	rtConfig.DatabaseConfig.CacheConfig.ChannelCacheConfig.MaxNumPending = new(2)
+	rt := NewRestTester(t, rtConfig)
+	defer rt.Close()
+
+	const username = "user"
+	rt.CreateUser(username, []string{"A"})
+	_ = rt.PutDoc("a1", `{"channels": "A"}`)
+	rt.WaitForPendingChanges()
+	var changes ChangesResults
+	changes.readUntilEmpty(rt, username, 0)
+	require.True(t, changes.IsSent("a1"))
+
+	gapSeq := allocateGap(rt)
+	require.Equal(t, uint64(3), gapSeq)
+	rt.SetUserChannels(username)
+	requirePendingBehindGap(rt, gapSeq, 1)
+	require.Zero(t, changes.readUntilEmpty(rt, username, 0), "the revocation is held back while the cache is below it")
+
+	_ = rt.PutDoc("hidden1", `{"channels": "gapChannel"}`)
+	_ = rt.PutDoc("hidden2", `{"channels": "gapChannel"}`)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, uint64(6), rt.GetDatabase().ChannelCacheForTest(t).GetHighCacheSequence())
+	}, 10*time.Second, time.Millisecond)
+	require.True(t, rt.GetDatabase().ChangeCacheForTest(t).WasSkipped(gapSeq))
+
+	changes.readUntilEmpty(rt, username, 0)
+	assert.True(t, changes.IsRevoked("a1"), "a1 must be revoked once the gap is skipped")
+}
+
+// TestRevocationsEitherSideOfCachedSequence revokes several channels below the cached sequence and B past it. The
+// revocations below the cached sequence must not wait for B's, and nothing in C may be lost. Revocations are read in
+// map order, so more channels below the cached sequence make it likelier that one is read after B's.
+func TestRevocationsEitherSideOfCachedSequence(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username = "user"
+	cachedRevocations := []string{"A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"}
+	rt.CreateUser(username, append([]string{"B", "C"}, cachedRevocations...))
+	for _, channel := range append([]string{"B"}, cachedRevocations...) {
+		_ = rt.PutDoc("doc"+channel, `{"channels": "`+channel+`"}`)
+	}
+	rt.WaitForPendingChanges()
+	var changes ChangesResults
+	changes.readUntilEmpty(rt, username, 0)
+	require.True(t, changes.IsSent("docB"))
+
+	rt.SetUserChannels(username, "B", "C")
+	rt.WaitForPendingChanges()
+
+	gapSeq := allocateGap(rt)
+	_ = rt.PutDoc("c1", `{"channels": "C"}`)
+	rt.SetUserChannels(username, "C")
+	requirePendingBehindGap(rt, gapSeq, 2)
+
+	changes.readUntilEmpty(rt, username, 0)
+	for _, channel := range cachedRevocations {
+		assert.True(t, changes.IsRevoked("doc"+channel), "doc%s must be revoked before the gap fills, as its revocation is cached", channel)
+	}
+	assert.False(t, changes.IsRevoked("docB"), "docB's revocation is held back while the cache is below it")
+
+	fillGap(rt, gapSeq)
+	changes.readUntilEmpty(rt, username, 0)
+	assert.True(t, changes.IsRevoked("docB"), "docB must be revoked once the user loses B")
+	assert.True(t, changes.IsSent("c1"), "c1 must be sent, as the user keeps C, last since %s", changes.Last_Seq)
+}
+
+// TestDeferredRevocationDuringTriggeredByResume resumes a grant's backfill from a TriggeredBy since, while a later
+// revocation is past the cached sequence. The rest of the backfill must be sent at once, and the revocation once the
+// gap fills. The sequences are:
+//
+//	#1 user with A, #2 a1 in A, #3 b1 in B, #4 b2 in B, #5 user gets B, #6 gap, #7 user loses A
+func TestDeferredRevocationDuringTriggeredByResume(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username = "user"
+	rt.CreateUser(username, []string{"A"})
+	_ = rt.PutDoc("a1", `{"channels": "A"}`)
+	_ = rt.PutDoc("b1", `{"channels": "B"}`)
+	_ = rt.PutDoc("b2", `{"channels": "B"}`)
+	rt.SetUserChannels(username, "A", "B")
+	rt.WaitForPendingChanges()
+
+	changes := rt.GetChanges("/{{.keyspace}}/_changes?revocations=true&since=2&limit=1", username)
+	changes.RequireDocIDs(t, []string{"b1"})
+	require.Equal(t, "5:3", changes.Last_Seq.String())
+
+	gapSeq := allocateGap(rt)
+	require.Equal(t, uint64(6), gapSeq)
+	rt.SetUserChannels(username, "B")
+	requirePendingBehindGap(rt, gapSeq, 1)
+
+	changes.readUntilEmpty(rt, username, 1)
+	assert.True(t, changes.IsSent("b2"), "b2 must be backfilled, as B's grant is cached, last since %s", changes.Last_Seq)
+	assert.Empty(t, changes.RevokedDocIDs(), "the revocation is held back while the cache is below it")
+
+	fillGap(rt, gapSeq)
+	changes.readUntilEmpty(rt, username, 1)
+	assert.Equal(t, []string{"a1"}, changes.RevokedDocIDs(), "last since %s", changes.Last_Seq)
+}
+
+// requireLongpollWokenByPendingRevocation parks a longpoll feed on a revocation of channel A, made by revoke, while
+// the revocation is past the cached sequence. The gap is filled with a doc the user can't see, so only polling the
+// cache can send the revocation once the gap fills.
+func requireLongpollWokenByPendingRevocation(rt *RestTester, username string, revoke func()) {
+	t := rt.TB()
+	t.Helper()
+	_ = rt.PutDoc("a1", `{"channels": "A"}`)
+	rt.WaitForPendingChanges()
+	var changes ChangesResults
+	changes.readUntilEmpty(rt, username, 0)
+	require.True(t, changes.IsSent("a1"))
+
+	gapSeq := allocateGap(rt)
+	revoke()
+	requirePendingBehindGap(rt, gapSeq, 1)
+
+	caughtUpWaiter := rt.GetDatabase().NewPullReplicationCaughtUpWaiter(t)
+	longpollDone := make(chan *TestResponse, 1)
+	go func() {
+		longpollDone <- rt.SendUserRequest(http.MethodGet,
+			"/{{.keyspace}}/_changes?feed=longpoll&timeout=20000&revocations=true&since="+changes.Last_Seq.String(), "", username)
+	}()
+	caughtUpWaiter.AddAndWait(1)
+	fillGap(rt, gapSeq)
+
+	var longpollResp *TestResponse
+	select {
+	case longpollResp = <-longpollDone:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "longpoll feed did not wake once the cache passed the revocation")
+	}
+	RequireStatus(t, longpollResp, http.StatusOK)
+	var longpollChanges ChangesResults
+	require.NoError(t, base.JSONUnmarshal(longpollResp.Body.Bytes(), &longpollChanges))
+	assert.True(t, longpollChanges.IsRevoked("a1"), "a1 must be revoked once the cache passes the revocation")
+}
+
+// TestSyncFunctionRevocationPastCachedSequenceWakesLongpoll revokes A from the user with a sync function access()
+// change. The sequences are:
+//
+//	#1 user, #2 grants doc gives A, #3 a1 in A, #4 gap, #5 grants doc takes A away
+func TestSyncFunctionRevocationPastCachedSequenceWakesLongpoll(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username = "user"
+	rt.CreateUser(username, nil)
+	grantsVersion := rt.PutDoc("grants", `{"accessUser": "`+username+`", "channels": "A"}`)
+
+	requireLongpollWokenByPendingRevocation(rt, username, func() {
+		_ = rt.UpdateDoc("grants", grantsVersion, `{"accessUser": "`+username+`", "channels": []}`)
+	})
+}
+
+// TestRoleRevocationPastCachedSequenceWakesLongpoll revokes A from the user by taking it off the user's role. The
+// role doc is notified when it is written, while the gap still holds it, so that wake comes too early to send the
+// revocation. The sequences are:
+//
+//	#1 role with A, #2 user with the role, #3 a1 in A, #4 gap, #5 role loses A
+func TestRoleRevocationPastCachedSequenceWakesLongpoll(t *testing.T) {
+	defer db.SuspendSequenceBatching()()
+	rt := NewRestTester(t, newRevocationGapConfig())
+	defer rt.Close()
+
+	const username, roleName = "user", "role"
+	resp := rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_role/"+roleName, GetRolePayload(t, "", rt.GetSingleDataStore(), []string{"A"}))
+	RequireStatus(t, resp, http.StatusCreated)
+	rt.CreateUser(username, nil, roleName)
+
+	requireLongpollWokenByPendingRevocation(rt, username, func() {
+		resp := rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_role/"+roleName, GetRolePayload(t, "", rt.GetSingleDataStore(), []string{}))
+		RequireStatus(t, resp, http.StatusOK)
+	})
+}
+
 // TestRevocationLimitDoesNotRevokeDocsNeverAccessible stops a changes feed part way through one channel's
 // revocation, then resumes into a second channel's revocation. Docs written to the second channel after access
 // was lost must not be sent as revocations.

@@ -165,6 +165,77 @@ func TestBlipContinuousPullRoleChannelGrant(t *testing.T) {
 	})
 }
 
+// TestBlipContinuousPullRoleChannelSwapPastCachedSequence moves a role from chan1 to chan2 while the update is past
+// the cached sequence, the shape of a role edit racing the caching feed. The parked pull wakes on the role update,
+// finds both the grant of chan2 and the revocation of chan1 past the cached sequence, and defers both. Nothing the
+// user can see is written afterwards, so only the feed's poll of the cached sequence can pick them up once the gap
+// fills: the deferred doc must then be backfilled.
+func TestBlipContinuousPullRoleChannelSwapPastCachedSequence(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg, base.KeyChanges, base.KeyCache)
+
+	btcRunner := NewBlipTesterClientRunner(t)
+	btcRunner.Run(func(t *testing.T) {
+		defer db.SuspendSequenceBatching()()
+		rt := NewRestTester(t, &RestTesterConfig{
+			SyncFn: channels.DocChannelsSyncFunction,
+			DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
+				CacheConfig: &CacheConfig{
+					// The gap must stay pending until the test fills it.
+					ChannelCacheConfig: &ChannelCacheConfig{MaxWaitPending: new(uint32(60_000))},
+				},
+			}},
+		})
+		defer rt.Close()
+
+		const (
+			username    = "alice"
+			roleName    = "swap-role"
+			revokedCh   = "chan1"
+			deferredCh  = "chan2"
+			deferredDoc = "deferredDoc"
+			visibleDoc  = "visibleDoc"
+		)
+		rt.CreateRole(roleName, []string{revokedCh})
+		rt.CreateUser(username, nil, roleName)
+
+		// deferredDoc first, so it sits below the revoked doc and only a backfill can send it.
+		deferredVersion := rt.PutDoc(deferredDoc, `{"channels":["`+deferredCh+`"]}`)
+		visibleVersion := rt.PutDoc(visibleDoc, `{"channels":["`+revokedCh+`"]}`)
+		rt.WaitForPendingChanges()
+
+		// Stamp chan1 and chan2 for the docs above before the pull starts. Left to the listener's own tick, the stamp
+		// could land after the gap is filled and wake the feed itself, so it would no longer depend on the poll.
+		database := rt.GetDatabase()
+		database.ChangeCacheForTest(t).WaitForDispatchForTest(t)
+		database.GetMutationListener(t).BroadcastTickForTest(t, rt.Context())
+
+		// The feed counts each time it parks, so a rise shows it has run an iteration and parked again.
+		totalCaughtUp := database.DbStats.CBLReplicationPull().NumPullReplTotalCaughtUp
+		caughtUpBefore := totalCaughtUp.Value()
+
+		client := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{Username: username})
+		defer client.Close()
+		btcRunner.StartPull(client.id)
+		btcRunner.WaitForVersion(client.id, visibleDoc, visibleVersion)
+		base.RequireStatGreaterThan(t, totalCaughtUp, caughtUpBefore)
+
+		// The gap holds the role update past the cached sequence. Its notification wakes the feed, which defers the
+		// swap and parks: from then on, nothing it watches changes.
+		caughtUpBefore = totalCaughtUp.Value()
+		gapSeq, err := db.AllocateTestSequence(rt.Context(), database)
+		require.NoError(t, err)
+		updateRoleChannels(rt, roleName, []string{deferredCh})
+		requirePendingBehindGap(rt, gapSeq, 1)
+		base.RequireStatGreaterThan(t, totalCaughtUp, caughtUpBefore)
+		// doc not found on client
+		_, found := btcRunner.GetVersion(client.id, deferredDoc, deferredVersion)
+		require.False(t, found)
+
+		fillGap(rt, gapSeq)
+		btcRunner.WaitForVersion(client.id, deferredDoc, deferredVersion)
+	})
+}
+
 // TestBlipOneShotPullAfterUserChannelGrant covers the one-shot path, which reaches the user count
 // through a different route: SimpleMultiChangesFeed baselines it during feed initialisation, and
 // checkForUserUpdates force-reloads for non-continuous feeds regardless of the count. The grant is

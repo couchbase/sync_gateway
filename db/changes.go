@@ -768,7 +768,7 @@ func (col *DatabaseCollectionWithUser) SimpleMultiChangesFeed(ctx context.Contex
 		var userCounter uint64                   // Wait counter used to identify changes to the user document
 		var changedChannels channels.ChangedKeys // Tracks channels added/removed to the user during changes processing.
 		var userChanged bool                     // Whether the user document has changed in a given iteration loop
-		var deferredBackfill bool                // Whether there's a backfill identified in the user doc that's deferred while the SG cache catches up
+		var deferredAccessChange bool            // Whether a grant's backfill or a revocation in the user doc is deferred while the SG cache catches up
 
 		// Retrieve the current max cached sequence - ensures there isn't a race between the subsequent channel cache queries
 		currentCachedSequence = col.changeCache().getChannelCache().GetHighCacheSequence()
@@ -873,7 +873,7 @@ func (col *DatabaseCollectionWithUser) SimpleMultiChangesFeed(ctx context.Contex
 			// could be written to channel X during one iteration, and channel Y during another.  Users
 			// with access to both channels would see two versions on the feed.
 
-			deferredBackfill = false
+			deferredAccessChange = false
 			for chanName, vbSeqAddedAt := range channelsSince {
 				chanOpts := options
 
@@ -945,7 +945,7 @@ func (col *DatabaseCollectionWithUser) SimpleMultiChangesFeed(ctx context.Contex
 				backfillRequired := seqAddedAt > 1 && options.Since.Before(SequenceID{Seq: seqAddedAt}) && seqAddedAt <= currentCachedSequence
 				if seqAddedAt > currentCachedSequence {
 					base.DebugfCtx(ctx, base.KeyChanges, "Grant for channel [%s] is after the current sequence - skipped for this iteration.  Grant:[%d] Current:[%d] %s", base.UD(chanName), seqAddedAt, currentCachedSequence, base.UD(to))
-					deferredBackfill = true
+					deferredAccessChange = true
 					continue
 				}
 
@@ -987,6 +987,14 @@ func (col *DatabaseCollectionWithUser) SimpleMultiChangesFeed(ctx context.Contex
 					return
 				}
 				for channel, revokedSeq := range channelsToRevoke {
+					// Hold a revocation back until the cache reaches it, as grants are above. Its entries move since to
+					// revokedSeq, after which a grant at revokedSeq counts as backfilled and other channels resume from
+					// just below it, so anything they gain from the sequences still to be cached would never be sent.
+					if revokedSeq > currentCachedSequence {
+						base.DebugfCtx(ctx, base.KeyChanges, "Revocation of channel [%s] is after the current sequence - skipped for this iteration.  Revoked:[%d] Current:[%d] %s", base.UD(channel), revokedSeq, currentCachedSequence, base.UD(to))
+						deferredAccessChange = true
+						continue
+					}
 					revocationSinceSeq := options.Since.SafeSequence()
 					revokeFrom := uint64(0)
 
@@ -1166,18 +1174,18 @@ func (col *DatabaseCollectionWithUser) SimpleMultiChangesFeed(ctx context.Contex
 
 		waitForChanges:
 			for {
-				// If we're in a deferred backfill, the user may not get notification when the cache catches up to the backfill (e.g. when the granting doc isn't
-				// visible to the user), and so ChangeWaiter.Wait() would block until the next user-visible doc arrives.  Poll the cache instead.
+				// If a grant's backfill or a revocation is deferred, the user may not get notification when the cache catches up to it (e.g. when the
+				// granting doc isn't visible to the user), and so ChangeWaiter.Wait() would block until the next user-visible doc arrives.  Poll the cache instead.
 				// Similar handling for when we see sequences later than the stable sequence, and for request_plus feeds below their target, whose
 				// target sequence may be in a channel the user can't see.
 				belowRequestPlus := options.RequestPlusSeq > currentCachedSequence
-				pollCache := deferredBackfill || postStableSeqsFound || belowRequestPlus
-				// A deferred backfill or post-stable sequence may be resolved by the next cached sequence, so either needs a
+				pollCache := deferredAccessChange || postStableSeqsFound || belowRequestPlus
+				// A deferred access change or post-stable sequence may be resolved by the next cached sequence, so either needs a
 				// re-run on any cache movement. A request_plus feed alone only wakes once the cache reaches its target, or on
 				// the poll timeout: re-running on every move walks all of the user's channels, which while the cache lags
 				// costs more than it saves. Changes the feed can see that land below the target wait for that wake.
 				wakeSeq := currentCachedSequence + 1
-				if belowRequestPlus && !deferredBackfill && !postStableSeqsFound {
+				if belowRequestPlus && !deferredAccessChange && !postStableSeqsFound {
 					wakeSeq = options.RequestPlusSeq
 				}
 				waitResponse := col.waitForFeedProgress(options.ChangesCtx, changeWaiter, pollCache, wakeSeq)
