@@ -165,12 +165,12 @@ func TestBlipContinuousPullRoleChannelGrant(t *testing.T) {
 	})
 }
 
-// TestBlipContinuousPullUserChannelSwapPastCachedSequence moves a user from chan1 to chan2 while the update is past
-// the cached sequence, the shape of an access change racing the caching feed. The parked pull wakes on the user update,
+// TestBlipContinuousPullRoleChannelSwapPastCachedSequence moves a role from chan1 to chan2 while the update is past
+// the cached sequence, the shape of a role edit racing the caching feed. The parked pull wakes on the role update,
 // finds both the grant of chan2 and the revocation of chan1 past the cached sequence, and defers both. Nothing the
 // user can see is written afterwards, so only the feed's poll of the cached sequence can pick them up once the gap
 // fills: the deferred doc must then be backfilled.
-func TestBlipContinuousPullUserChannelSwapPastCachedSequence(t *testing.T) {
+func TestBlipContinuousPullRoleChannelSwapPastCachedSequence(t *testing.T) {
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg, base.KeyChanges, base.KeyCache)
 
 	btcRunner := NewBlipTesterClientRunner(t)
@@ -189,12 +189,14 @@ func TestBlipContinuousPullUserChannelSwapPastCachedSequence(t *testing.T) {
 
 		const (
 			username    = "alice"
+			roleName    = "swap-role"
 			revokedCh   = "chan1"
 			deferredCh  = "chan2"
 			deferredDoc = "deferredDoc"
 			visibleDoc  = "visibleDoc"
 		)
-		rt.CreateUser(username, []string{revokedCh})
+		rt.CreateRole(roleName, []string{revokedCh})
+		rt.CreateUser(username, nil, roleName)
 
 		// deferredDoc first, so it sits below the revoked doc and only a backfill can send it.
 		deferredVersion := rt.PutDoc(deferredDoc, `{"channels":["`+deferredCh+`"]}`)
@@ -217,19 +219,19 @@ func TestBlipContinuousPullUserChannelSwapPastCachedSequence(t *testing.T) {
 		btcRunner.WaitForVersion(client.id, visibleDoc, visibleVersion)
 		base.RequireStatGreaterThan(t, totalCaughtUp, caughtUpBefore)
 
-		// The gap holds the user update past the cached sequence. Its notification wakes the feed, which defers the
+		// The gap holds the role update past the cached sequence. Its notification wakes the feed, which defers the
 		// swap and parks: from then on, nothing it watches changes.
 		caughtUpBefore = totalCaughtUp.Value()
 		gapSeq, err := db.AllocateTestSequence(rt.Context(), database)
 		require.NoError(t, err)
-		updateUserChannels(rt, username, []string{deferredCh}, nil)
-		requirePendingBehindGap(t, rt, gapSeq, 1)
+		updateRoleChannels(rt, roleName, []string{deferredCh})
+		requirePendingBehindGap(rt, gapSeq, 1)
 		base.RequireStatGreaterThan(t, totalCaughtUp, caughtUpBefore)
 		// doc not found on client
 		_, found := btcRunner.GetVersion(client.id, deferredDoc, deferredVersion)
 		require.False(t, found)
 
-		fillGap(t, rt, gapSeq)
+		fillGap(rt, gapSeq)
 		btcRunner.WaitForVersion(client.id, deferredDoc, deferredVersion)
 	})
 }

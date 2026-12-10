@@ -595,6 +595,20 @@ func (rt *RestTester) CreateUser(username string, channels []string, roles ...st
 	RequireStatus(rt.TB(), response, http.StatusCreated)
 }
 
+// SetUserChannels replaces the user's admin channels via the admin API. With no channels, the user loses them all.
+func (rt *RestTester) SetUserChannels(username string, channels ...string) {
+	rt.TB().Helper()
+	// GetUserPayload leaves the channels unchanged for a nil slice.
+	payload := GetUserPayload(rt.TB(), "", RestTesterDefaultUserPassword, "", rt.GetSingleDataStore(), append([]string{}, channels...), nil)
+	var response *TestResponse
+	if rt.AdminInterfaceAuthentication {
+		response = rt.SendAdminRequestWithAuth(http.MethodPut, "/{{.db}}/_user/"+username, payload, base.TestClusterUsername(), base.TestClusterPassword())
+	} else {
+		response = rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, payload)
+	}
+	RequireStatus(rt.TB(), response, http.StatusOK)
+}
+
 // DeleteUser deletes the given user via the admin API.
 func (rt *RestTester) DeleteUser(username string) {
 	rt.TB().Helper()
