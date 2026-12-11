@@ -27,7 +27,6 @@ import (
 	"github.com/couchbase/sync_gateway/auth"
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
-	"github.com/couchbase/sync_gateway/db"
 	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
 	"github.com/go-jose/go-jose/v4"
@@ -356,11 +355,6 @@ func TestLocalJWTAndOIDCCoexistence(t *testing.T) {
 					},
 					Algorithms: []string{"RS256"},
 					Keys:       auth.JSONWebKeys{testRSAJWK},
-				},
-			},
-			Unsupported: &db.UnsupportedOptions{
-				OidcTestProvider: &db.OidcTestProviderOptions{
-					Enabled: true,
 				},
 			},
 		}

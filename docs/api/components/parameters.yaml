@@ -251,20 +251,6 @@ oidc-code:
   schema:
     type: string
   description: The OpenID Connect authentication code.
-oidc-redirect_uri:
-  name: redirect_uri
-  in: query
-  required: false
-  schema:
-    type: string
-  description: The Sync Gateway OpenID Connect callback URL.
-oidc-scope:
-  name: scope
-  in: query
-  required: true
-  schema:
-    type: string
-  description: The OpenID Connect authentication scope.
 oidc-state:
   name: state
   in: query

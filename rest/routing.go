@@ -95,19 +95,6 @@ func createCommonRouter(sc *ServerContext, privs handlerPrivs, serverType server
 	dbr.Handle("/_oidc_refresh", makeHandler(sc, publicPrivs, nil, nil, (*handler).handleOIDCRefresh)).Methods("GET")
 	dbr.Handle("/_oidc_challenge", makeHandler(sc, publicPrivs, nil, nil, (*handler).handleOIDCChallenge)).Methods("GET")
 
-	oidcr := dbr.PathPrefix("/_oidc_testing").Subrouter()
-
-	// Client discovery endpoint
-	oidcr.Handle("/.well-known/openid-configuration", makeHandler(sc, publicPrivs, nil, nil, (*handler).handleOidcProviderConfiguration)).Methods("GET")
-
-	oidcr.Handle("/authorize", makeHandler(sc, publicPrivs, nil, nil, (*handler).handleOidcTestProviderAuthorize)).Methods("GET", "POST")
-
-	oidcr.Handle("/token", makeHandler(sc, publicPrivs, nil, nil, (*handler).handleOidcTestProviderToken)).Methods("POST")
-
-	oidcr.Handle("/certs", makeHandler(sc, publicPrivs, nil, nil, (*handler).handleOidcTestProviderCerts)).Methods("GET")
-
-	oidcr.Handle("/authenticate", makeHandler(sc, publicPrivs, nil, nil, (*handler).handleOidcTestProviderAuthenticate)).Methods("GET", "POST")
-
 	dbr.Handle("/_blipsync", makeHandler(sc, privs, []Permission{PermWriteAppData}, nil, (*handler).handleBLIPSync)).Methods("GET")
 
 	// User queries & functions

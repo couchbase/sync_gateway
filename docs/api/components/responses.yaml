@@ -70,33 +70,6 @@ OIDC-invalid-provider:
   description: 'The provider provided is not defined in the Sync Gateway config. If no provided was specified then there is no default provider set. '
 OIDC-connection:
   description: Unable to connect and validate with the OpenID Connect provider requested
-OIDC-test-provider-disabled:
-  description: 'The OpenID Connect unsupported config option `oidc_test_provider` is not enabled. To use this endpoint, this option must be enabled.'
-OIDC-invalid-scope:
-  description: A validation error occurred with the scope.
-  content:
-    application/json:
-      schema:
-        $ref: ./schemas.yaml#/HTTP-Error
-OIDC-testing-internal-error:
-  description: An error occurred.
-  content:
-    application/json:
-      schema:
-        $ref: ./schemas.yaml#/HTTP-Error
-OIDC-token:
-  description: Properties expected back from an OpenID Connect provider after successful authentication
-  content:
-    application/json:
-      schema:
-        $ref: ./schemas.yaml#/OIDC-token
-OIDC-testing-redirect:
-  description: Redirecting to Sync Gateway OpenID Connect callback URL
-  headers:
-    Location:
-      schema:
-        type: string
-      description: The location to the Sync Gateway OpenID Connect callback URL.
 invalid-doc-id:
   description: |-
     Document ID is not in an allowed format therefore is invalid.

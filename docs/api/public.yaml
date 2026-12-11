@@ -72,21 +72,6 @@ paths:
     $ref: './paths/public/db-_oidc_callback.yaml'
   '/{db}/_oidc_refresh':
     $ref: './paths/public/db-_oidc_refresh.yaml'
-  '/{db}/_oidc_testing/.well-known/openid-configuration':
-    $ref: './paths/common/db-_oidc_testing-.well-known-openid-configuration.yaml'
-    x-capella: false
-  '/{db}/_oidc_testing/authorize':
-    $ref: './paths/common/db-_oidc_testing-authorize.yaml'
-    x-capella: false
-  '/{db}/_oidc_testing/token':
-    $ref: './paths/common/db-_oidc_testing-token.yaml'
-    x-capella: false
-  '/{db}/_oidc_testing/certs':
-    $ref: './paths/common/db-_oidc_testing-certs.yaml'
-    x-capella: false
-  '/{db}/_oidc_testing/authenticate':
-    $ref: './paths/common/db-_oidc_testing-authenticate.yaml'
-    x-capella: false
   '/{db}/_blipsync':
     $ref: './paths/public/db-_blipsync.yaml'
   # couchdb compatibility, put at the end to show at bottom

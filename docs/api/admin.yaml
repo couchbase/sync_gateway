@@ -185,16 +185,6 @@ paths:
     $ref: './paths/admin/db-_oidc_callback.yaml'
   '/{db}/_oidc_refresh':
     $ref: './paths/admin/db-_oidc_refresh.yaml'
-  '/{db}/_oidc_testing/.well-known/openid-configuration':
-    $ref: './paths/common/db-_oidc_testing-.well-known-openid-configuration.yaml'
-  '/{db}/_oidc_testing/authorize':
-    $ref: './paths/common/db-_oidc_testing-authorize.yaml'
-  '/{db}/_oidc_testing/token':
-    $ref: './paths/common/db-_oidc_testing-token.yaml'
-  '/{db}/_oidc_testing/certs':
-    $ref: './paths/common/db-_oidc_testing-certs.yaml'
-  '/{db}/_oidc_testing/authenticate':
-    $ref: './paths/common/db-_oidc_testing-authenticate.yaml'
   '/{db}/_blipsync':
     $ref: './paths/admin/db-_blipsync.yaml'
   # deprecated endpoints, put at the end to show up at the bottom

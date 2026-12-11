@@ -463,39 +463,6 @@ OIDC-callback:
       description: The time until the id_token expires (TTL).
       type: integer
   title: OpenID Connect callback properties
-OIDC-token:
-  description: Properties expected back from an OpenID Connect provider after successful authentication
-  type: object
-  properties:
-    access_token:
-      type: string
-    token_type:
-      type: string
-    refresh_token:
-      type: string
-    expires_in:
-      type: integer
-      minimum: 0
-    id_token:
-      type: string
-  title: OIDC-token
-OIDC-login-page-handler:
-  description: Properties passed from the OpenID Connect mock login page to the handler
-  type: object
-  properties:
-    username:
-      type: string
-    tokenttl:
-      type: string
-    identity-token-formats:
-      type: string
-    authenticated:
-      type: string
-  required:
-    - username
-    - tokenttl
-    - identity-token-formats
-    - authenticated
 Document:
   description: |-
     A Sync Gateway document. The document body is a JSON object whose top-level fields are the application's own data; Sync Gateway metadata is inlined into the same object using reserved `_`-prefixed field names (`_id`, `_rev`, `_exp`, etc.) listed below. Any top-level field that does not start with `_` is treated as user data and stored verbatim, and field values can be any valid JSON (including nested objects and arrays).
@@ -1748,10 +1715,11 @@ Database:
           description: Set the kv pool to use a different buffer size.
           type: integer
         oidc_test_provider:
+          description: This option is ignored. The OpenID Connect test provider was removed.
+          deprecated: true
           type: object
           properties:
             enabled:
-              description: Whether the `oidc_test_provider` endpoints should be exposed on the public API.
               type: boolean
         oidc_tls_skip_verify:
           description: Enable self-signed certificates for OIDC testing.
