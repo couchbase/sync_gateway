@@ -42,8 +42,8 @@ github.com/couchbase/go-couchbase v0.1.1 h1:ClFXELcKj/ojyoTYbsY34QUrrYCBi/1G749s
 github.com/couchbase/go-couchbase v0.1.1/go.mod h1:+/bddYDxXsf9qt0xpDUtRR47A2GjaXmGGAqQ/k3GJ8A=
 github.com/couchbase/gocb/v2 v2.13.0 h1:YTXifV8kZHDbk25G+UH+PvQztWJik95c9cB0jMcJCFQ=
 github.com/couchbase/gocb/v2 v2.13.0/go.mod h1:pVF9vCn9ADJC2982v5TyLup2QnhPw2q+Kh06ugvlfdw=
-github.com/couchbase/gocbcore/v10 v10.10.0 h1:rNMNki4NCXg233cvmbM0uDYn3+W2JjOh+oZK89IjgOc=
-github.com/couchbase/gocbcore/v10 v10.10.0/go.mod h1:scMkWvKdSzElNe+2nE/B/vMw6nOii6VelHBsbkTQdp8=
+github.com/couchbase/gocbcore/v10 v10.10.1 h1:oQGWpOmmdd7IVj6F8Kai5v0XhThC3kFId/J4HTnUmLU=
+github.com/couchbase/gocbcore/v10 v10.10.1/go.mod h1:scMkWvKdSzElNe+2nE/B/vMw6nOii6VelHBsbkTQdp8=
 github.com/couchbase/gocbcoreps v0.1.5-0.20261005161736-7de374b343fa h1:PgDafiDQhwmv5ntvsdJY5hUL7cEJgFlh/VCJGS8vCwg=
 github.com/couchbase/gocbcoreps v0.1.5-0.20261005161736-7de374b343fa/go.mod h1:HvHR0NN6It8FKewZxQz+73FJQ/vST5FH8VF4CmGiDvA=
 github.com/couchbase/gomemcached v0.3.3 h1:D7qqXLO8wNa4pn5oE65lT3pA3IeStn4joT7/JgGXzKc=
