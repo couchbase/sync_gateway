@@ -8,7 +8,6 @@
 package rest
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -2745,14 +2744,10 @@ func TestRevocationMessage(t *testing.T) {
 
 		// Skip to seq 4 and then create doc in channel A
 		revocationTester.fillToSeq(4)
-		version := rt.PutDoc("doc", `{"channels": "A"}`)
+		_ = rt.PutDoc("doc", `{"channels": "A"}`)
 
-		// Start pull
 		rt.WaitForPendingChanges()
-		btcRunner.StartOneshotPull(btc.id)
-
-		// Wait for doc revision to come over
-		_ = btcRunner.WaitForPullRevMessage(btc.id, "doc", version)
+		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		// The blip connection caches the user, and only reloads it once the caching feed notifies on
 		// the user doc - the change cache catching up is not enough to guarantee that has happened.
@@ -2763,74 +2758,19 @@ func TestRevocationMessage(t *testing.T) {
 		db.WaitForUserWaiterChange(t, userWaiter)
 
 		const doc1ID = "doc1"
-		version = rt.PutDoc(doc1ID, `{"channels": "!"}`)
+		version := rt.PutDoc(doc1ID, `{"channels": "!"}`)
 
 		revocationTester.fillToSeq(10)
-		version = rt.UpdateDoc(doc1ID, version, `{}`)
+		_ = rt.UpdateDoc(doc1ID, version, `{}`)
 
 		// Start a pull since 5 to receive revocation and removal
 		rt.WaitForPendingChanges()
-		btcRunner.StartPullSince(btc.id, BlipTesterPullOptions{Continuous: false, Since: "5"})
-
-		// Wait for doc1 rev2 - This is the last rev we expect so we can be sure replication is complete here
-		_ = btcRunner.WaitForVersion(btc.id, doc1ID, version)
-
-		messages := btc.pullReplication.GetMessages()
-
-		testCases := []struct {
-			Name            string
-			DocID           string
-			ExpectedDeleted int64
-		}{
-			{
-				Name:            "Revocation",
-				DocID:           "doc",
-				ExpectedDeleted: int64(2),
-			},
-			{
-				Name:            "Removed",
-				DocID:           "doc1",
-				ExpectedDeleted: int64(4),
-			},
-		}
-
-		for _, testCase := range testCases {
-			rt.Run(testCase.Name, func(t *testing.T) {
-				// Verify the deleted property in the changes message is "2" this indicated a revocation
-				for _, msg := range messages {
-					if msg.Properties[db.BlipProfile] == db.MessageChanges {
-						var changesMessages [][]any
-						err := msg.ReadJSONBody(&changesMessages)
-						if err != nil {
-							continue
-						}
-
-						if len(changesMessages) != 2 || len(changesMessages[0]) != 4 {
-							continue
-						}
-
-						criteriaMet := false
-						for _, changesMessage := range changesMessages {
-							castedNum, ok := changesMessage[3].(json.Number)
-							if !ok {
-								continue
-							}
-							intDeleted, err := castedNum.Int64()
-							if err != nil {
-								continue
-							}
-							if docName, ok := changesMessage[1].(string); ok && docName == testCase.DocID && intDeleted == testCase.ExpectedDeleted {
-								criteriaMet = true
-								break
-							}
-						}
-
-						assert.True(t, criteriaMet)
-					}
-				}
-			})
-		}
-
+		batches := btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "5"})
+		require.Len(t, changesDocIDs(batches), 2)
+		require.Equal(t, map[string]uint{
+			"doc":  2, // revoked
+			doc1ID: 4, // removed
+		}, changesDeletedFlags(batches))
 	})
 }
 
@@ -2841,7 +2781,6 @@ func TestRevocationNoRev(t *testing.T) {
 
 	btcRunner := NewBlipTesterClientRunner(t)
 	const docID = "doc"
-	const waitMarkerID = "docmarker"
 
 	btcRunner.Run(func(t *testing.T) {
 		revocationTester, rt := InitScenario(t, nil)
@@ -2863,11 +2802,8 @@ func TestRevocationNoRev(t *testing.T) {
 		rt.WaitForPendingChanges()
 		firstOneShotSinceSeq := rt.GetDocumentSequence("doc")
 
-		// OneShot pull to grab doc
 		rt.WaitForPendingChanges()
-		btcRunner.StartOneshotPull(btc.id)
-
-		_ = btcRunner.WaitForVersion(btc.id, docID, version)
+		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		// The blip connection caches the user, and only reloads it once the caching feed notifies on
 		// the user doc - the change cache catching up is not enough to guarantee that has happened.
@@ -2878,25 +2814,12 @@ func TestRevocationNoRev(t *testing.T) {
 		db.WaitForUserWaiterChange(t, userWaiter)
 
 		_ = rt.UpdateDoc(docID, version, `{"channels": "A", "val": "mutate"}`)
-
-		waitMarkerVersion := rt.PutDoc(waitMarkerID, `{"channels": "!"}`)
 		rt.WaitForPendingChanges()
 
 		lastSeqStr := strconv.FormatUint(firstOneShotSinceSeq, 10)
-		btcRunner.StartPullSince(btc.id, BlipTesterPullOptions{Continuous: false, Since: lastSeqStr})
-
-		_ = btcRunner.WaitForVersion(btc.id, waitMarkerID, waitMarkerVersion)
-
-		changesMsg := btc.getMostRecentChangesMessage()
-		var messageBody []any
-		require.NoError(t, changesMsg.ReadJSONBody(&messageBody))
-		require.Len(t, messageBody, 2)
-		require.Len(t, messageBody[0], 4)
-
-		deletedFlag, err := messageBody[0].([]any)[3].(json.Number).Int64()
-		require.NoError(t, err)
-
-		assert.Equal(t, deletedFlag, int64(2))
+		batches := btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: lastSeqStr})
+		require.Equal(t, []string{docID}, changesDocIDs(batches))
+		require.Equal(t, map[string]uint{docID: 2}, changesDeletedFlags(batches)) // revoked
 	})
 }
 
