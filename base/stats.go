@@ -978,7 +978,7 @@ type SharedBucketImportStats struct {
 	ImportCancelCAS *SgwIntStat `json:"import_cancel_cas"`
 	// The total number of errors arising as a result of a document import.
 	ImportErrorCount *SgwIntStat `json:"import_error_count"`
-	// The total time taken to process a document import.
+	// The total time taken to process document imports, including imports that were cancelled or failed.
 	ImportProcessingTime *SgwIntStat `json:"import_processing_time"`
 	// The highest sequence number value imported.
 	ImportHighSeq *SgwIntStat `json:"import_high_seq"`
