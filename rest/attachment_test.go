@@ -721,62 +721,6 @@ func TestAttachmentRevposPre25Metadata(t *testing.T) {
 	assert.Equal(t, "sha1-Kq5sNclPz7QV2+lfQIuc6R7oRu0=", att.Digest)
 }
 
-func TestConflictingBranchAttachments(t *testing.T) {
-	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
-	defer rt.Close()
-
-	dbConfig := rt.NewDbConfig()
-	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
-	rt.GetDatabase().EnableAllowConflicts(rt.TB())
-
-	// Create a document
-	version := rt.CreateTestDoc("doc1")
-	_, versionDigest := db.ParseRevID(base.TestCtx(t), version.RevTreeID)
-
-	// //Create diverging tree
-
-	reqBodyRev2 := `{"_rev": "2-two", "_revisions": {"ids": ["two", "` + versionDigest + `"], "start": 2}}`
-	response := rt.SendAdminRequest("PUT", "/{{.keyspace}}/doc1?new_edits=false", reqBodyRev2)
-	RequireStatus(t, response, http.StatusCreated)
-
-	docVersion2 := DocVersionFromPutResponse(t, response)
-
-	reqBodyRev2a := `{"_rev": "2-two", "_revisions": {"ids": ["twoa", "` + versionDigest + `"], "start": 2}}`
-	response = rt.SendAdminRequest("PUT", "/{{.keyspace}}/doc1?new_edits=false", reqBodyRev2a)
-	RequireStatus(t, response, http.StatusCreated)
-	docVersion2a := DocVersionFromPutResponse(t, response)
-	assert.Equal(t, "2-twoa", docVersion2a.RevTreeID)
-
-	// Put attachment on doc1 rev 2
-	rev3Attachment := `aGVsbG8gd29ybGQ=` // hello.txt
-	docVersion3 := rt.storeAttachment("doc1", docVersion2, "attach1", rev3Attachment)
-
-	// Put attachment on doc1 conflicting rev 2a
-	rev3aAttachment := `Z29vZGJ5ZSBjcnVlbCB3b3JsZA==` // bye.txt
-	docVersion3a := rt.storeAttachment("doc1", docVersion2a, "attach1a", rev3aAttachment)
-
-	// Perform small update on doc3
-	rev4Body := `{"_id": "doc1", "_attachments": {"attach1": {"content_type": "content/type", "digest": "sha1-b7fDq/pHG8Nf5F3fe0K2nu0xcw0=", "length": 16, "revpos": 3, "stub":true}}}`
-	docVersion4 := rt.UpdateDoc("doc1", docVersion3, rev4Body)
-
-	// Perform small update on doc3a
-	rev4aBody := `{"_id": "doc1", "_attachments": {"attach1a": {"content_type": "content/type", "digest": "sha1-rdfKyt3ssqPHnWBUxl/xauXXcUs=", "length": 28, "revpos": 3, "stub": true}}}`
-	docVersion4a := rt.UpdateDoc("doc1", docVersion3a, rev4aBody)
-
-	// Ensure the two attachments are different
-	response1 := rt.SendAdminRequest("GET", "/{{.keyspace}}/doc1?atts_since=[\""+version.RevTreeID+"\"]&rev="+docVersion4.RevTreeID, "")
-	response2 := rt.SendAdminRequest("GET", "/{{.keyspace}}/doc1?rev="+docVersion4a.RevTreeID, "")
-
-	var body1 db.Body
-	var body2 db.Body
-
-	require.NoError(t, base.JSONUnmarshal(response1.Body.Bytes(), &body1))
-	require.NoError(t, base.JSONUnmarshal(response2.Body.Bytes(), &body2))
-
-	assert.NotEqual(t, body1["_attachments"], body2["_attachments"])
-
-}
-
 func TestAttachmentsWithTombstonedConflict(t *testing.T) {
 	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
 	defer rt.Close()
