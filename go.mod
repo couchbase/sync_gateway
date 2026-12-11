@@ -11,8 +11,8 @@ require (
 	github.com/couchbase/cbgt v1.4.15-0.20260925074949-0c7e969a5c41
 	github.com/couchbase/clog v0.1.0
 	github.com/couchbase/go-blip v0.0.0-20260106113615-002c1b20b67a
-	github.com/couchbase/gocb/v2 v2.13.0
-	github.com/couchbase/gocbcore/v10 v10.10.0
+	github.com/couchbase/gocb/v2 v2.13.1
+	github.com/couchbase/gocbcore/v10 v10.10.1
 	github.com/couchbase/gomemcached v0.3.3
 	github.com/couchbase/sg-bucket v0.0.0-20260714130240-329df715dd61
 	github.com/couchbasedeps/fast-skiplist v0.0.0-20250722125747-e0dd031fe2ac
@@ -110,7 +110,7 @@ require (
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc // indirect
-	google.golang.org/grpc v1.84.0 // indirect
+	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/sourcemap.v1 v1.0.5 // indirect
 	gotest.tools/gotestsum v1.13.0 // indirect
