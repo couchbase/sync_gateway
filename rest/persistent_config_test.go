@@ -11,17 +11,21 @@ package rest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
+	"github.com/gorilla/mux"
 )
 
 func TestAutomaticConfigUpgrade(t *testing.T) {
@@ -1526,6 +1530,173 @@ func TestDeleteDbConfigAlreadyDeletedByPeer(t *testing.T) {
 
 	RequireStatus(t, node.SendAdminRequest(http.MethodDelete, "/"+dbName+"/", ""), http.StatusOK)
 	assert.Nil(t, node.ServerContext().GetDatabaseConfig(dbName))
+}
+
+// TestDeleteDbConfigUnloadedByConfigPollerDuringRequest deletes a database on a node after the request passed the
+// handler's database lookup, but a peer deleted the database and the config poller unloaded it before handleDeleteDB ran.
+func TestDeleteDbConfigUnloadedByConfigPollerDuringRequest(t *testing.T) {
+	ctx := base.TestCtx(t)
+	rtc := NewRestTesterCluster(t, &RestTesterClusterConfig{NumNodes: 2})
+	defer rtc.Close(ctx)
+
+	const dbName = "db"
+	createDbOnCluster(t, rtc, dbName)
+	node, peer := rtc.Node(0), rtc.Node(1)
+	sc := node.ServerContext()
+
+	RequireStatus(t, peer.SendAdminRequest(http.MethodDelete, "/"+dbName+"/", ""), http.StatusOK)
+	require.True(t, sc.RemoveDatabase(ctx, dbName, "simulating config poller"))
+
+	// The request path has no hook inside the race window, so call the handler method directly.
+	err := newDeleteDBHandler(sc, dbName).handleDeleteDB()
+	require.Error(t, err)
+	status, msg := base.ErrorAsHTTPStatus(err)
+	assert.Equal(t, http.StatusNotFound, status, "unexpected error: %s", msg)
+	assert.Nil(t, sc.GetDatabaseConfig(dbName))
+}
+
+// bootstrapFaults turns forced errors on the bootstrap connection on and off while the server runs.
+type bootstrapFaults struct {
+	kvError          atomic.Bool // fails every metadata read
+	unreadableBucket atomic.Bool // lists an extra bucket before the real ones and fails every read from it
+}
+
+const unreadableBucketName = "unreadable"
+
+func (f *bootstrapFaults) leakyConfig() *base.LeakyBootstrapConnectionConfig {
+	return &base.LeakyBootstrapConnectionConfig{
+		BeforeGetMetadataDocument: func(bucket, _ string) error {
+			if f.kvError.Load() {
+				return errors.New("simulated KV error")
+			}
+			if bucket == unreadableBucketName {
+				return errors.New("simulated unreadable bucket")
+			}
+			return nil
+		},
+		AfterGetConfigBuckets: func(buckets []string) []string {
+			if f.unreadableBucket.Load() {
+				return append([]string{unreadableBucketName}, buckets...)
+			}
+			return buckets
+		},
+	}
+}
+
+// newRestTesterWithBootstrapFaults returns a persistent config RestTester with database "db" unloaded from the node.
+// The caller must close the RestTester.
+func newRestTesterWithBootstrapFaults(t *testing.T) (*RestTester, *bootstrapFaults) {
+	faults := &bootstrapFaults{}
+	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true, LeakyBootstrapConnectionConfig: faults.leakyConfig()})
+	RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
+	require.True(t, rt.ServerContext().RemoveDatabase(rt.Context(), "db", "test"))
+	return rt, faults
+}
+
+// TestBucketNameFromDbNameNotLoaded looks up the bucket of a database that is not loaded on this node.
+func TestBucketNameFromDbNameNotLoaded(t *testing.T) {
+	rt, faults := newRestTesterWithBootstrapFaults(t)
+	defer rt.Close()
+	ctx := rt.Context()
+	sc := rt.ServerContext()
+
+	t.Run("config in bucket", func(t *testing.T) {
+		bucket, found, err := sc.bucketNameFromDbName(ctx, "db")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, rt.Bucket().GetName(), bucket)
+	})
+	t.Run("config not in bucket", func(t *testing.T) {
+		_, found, err := sc.bucketNameFromDbName(ctx, "nodb")
+		require.NoError(t, err)
+		assert.False(t, found)
+	})
+	t.Run("KV error", func(t *testing.T) {
+		faults.kvError.Store(true)
+		defer faults.kvError.Store(false)
+		_, found, err := sc.bucketNameFromDbName(ctx, "db")
+		require.ErrorContains(t, err, "simulated KV error")
+		assert.False(t, found)
+	})
+	t.Run("unreadable bucket", func(t *testing.T) {
+		faults.unreadableBucket.Store(true)
+		defer faults.unreadableBucket.Store(false)
+
+		bucket, found, err := sc.bucketNameFromDbName(ctx, "db")
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, rt.Bucket().GetName(), bucket)
+
+		_, found, err = sc.bucketNameFromDbName(ctx, "nodb")
+		require.ErrorContains(t, err, "simulated unreadable bucket")
+		assert.False(t, found)
+	})
+}
+
+// TestBucketNameFromDbNameTwoBuckets looks up two databases in different buckets that are not loaded on this node.
+// Whatever order the buckets are scanned in, one lookup reads a bucket without its config first.
+func TestBucketNameFromDbNameTwoBuckets(t *testing.T) {
+	base.RequireNumTestBuckets(t, 2)
+	rt := NewRestTesterPersistentConfig(t)
+	defer rt.Close()
+	ctx := rt.Context()
+	sc := rt.ServerContext()
+
+	bucket2 := base.GetTestBucket(t)
+	defer bucket2.Close(ctx)
+	dbConfig := rt.NewDbConfig()
+	dbConfig.Scopes = GetCollectionsConfig(rt.TB(), bucket2, 1)
+	dbConfig.BucketConfig = BucketConfig{Bucket: new(bucket2.GetName())}
+	RequireStatus(t, rt.CreateDatabase("db2", dbConfig), http.StatusCreated)
+
+	require.True(t, sc.RemoveDatabase(ctx, "db", "test"))
+	require.True(t, sc.RemoveDatabase(ctx, "db2", "test"))
+
+	for dbName, wantBucket := range map[string]string{"db": rt.Bucket().GetName(), "db2": bucket2.GetName()} {
+		bucket, found, err := sc.bucketNameFromDbName(ctx, dbName)
+		require.NoError(t, err, "db %s", dbName)
+		assert.True(t, found, "db %s", dbName)
+		assert.Equal(t, wantBucket, bucket, "db %s", dbName)
+	}
+}
+
+// TestDeleteDbConfigNotLoaded deletes a database whose config is in the bucket but is not loaded on this node.
+func TestDeleteDbConfigNotLoaded(t *testing.T) {
+	rt := NewRestTesterPersistentConfig(t)
+	defer rt.Close()
+	ctx := rt.Context()
+	sc := rt.ServerContext()
+	require.True(t, sc.RemoveDatabase(ctx, "db", "test"))
+
+	RequireStatus(t, rt.SendAdminRequest(http.MethodDelete, "/db/", ""), http.StatusOK)
+
+	_, err := sc.BootstrapContext.GetConfigName(ctx, rt.Bucket().GetName(), sc.Config.Bootstrap.ConfigGroupID, "db", &dbConfigNameOnly{})
+	require.True(t, base.IsDocNotFoundError(err), "expected not found, got %v", err)
+	_, found, err := sc.bucketNameFromDbName(ctx, "db")
+	require.NoError(t, err)
+	assert.False(t, found)
+}
+
+// TestDeleteDbNotLoadedKVError deletes a database that is not loaded on this node while the config lookup fails.
+func TestDeleteDbNotLoadedKVError(t *testing.T) {
+	rt, faults := newRestTesterWithBootstrapFaults(t)
+	defer rt.Close()
+	faults.kvError.Store(true)
+
+	// A REST request gets a 404 from GetInactiveDatabase before it reaches handleDeleteDB, so call the handler directly.
+	err := newDeleteDBHandler(rt.ServerContext(), "db").handleDeleteDB()
+	require.ErrorContains(t, err, "simulated KV error")
+	status, _ := base.ErrorAsHTTPStatus(err)
+	assert.Equal(t, http.StatusInternalServerError, status)
+}
+
+// newDeleteDBHandler builds an admin handler for DELETE /{db}/, as the router would for a database that is not loaded.
+func newDeleteDBHandler(sc *ServerContext, dbName string) *handler {
+	rq := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/"+dbName+"/", nil), map[string]string{"db": dbName})
+	h := newHandler(sc, adminPrivs, adminServer, httptest.NewRecorder(), rq, handlerOptions{runOffline: true, allowNilDBContext: true})
+	h.addDatabaseLogContext(dbName, nil)
+	h.rqCtx = base.UserLogCtx(h.ctx(), base.UserSyncGatewayAdmin, base.UserDomainSyncGatewayAdmin, nil)
+	return h
 }
 
 // TestDeleteDbConfigDocDeletedByPeerDuringDelete deletes a database on a node while a peer deletes the same database.
