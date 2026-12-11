@@ -15,7 +15,7 @@ on:
     types: [opened, ready_for_review, reopened]
 
 concurrency:
-  # factory-droid[bot] dispatches get a unique per-run suffix so the bot's own status comments cannot cancel an in-flight @droid run.
+  # factory-droid[bot] dispatches get a unique per-run suffix so the bot's own status comments cannot cancel an in-flight /droid run.
   group: >-
     ${{ github.workflow }}-${{
     github.event.pull_request.number ||
@@ -39,7 +39,7 @@ jobs:
         github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
         contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-        contains(github.event.comment.body, '@droid')
+        contains(github.event.comment.body, '/droid')
       ) || (
         github.event_name == 'pull_request' &&
         github.event.pull_request.draft == false &&
@@ -63,4 +63,5 @@ jobs:
         with:
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
           review_model: gpt-5.2
+          trigger_phrase: "/droid"
           automatic_review: ${{ github.event_name == 'pull_request' }}
