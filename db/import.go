@@ -125,6 +125,9 @@ func (db *DatabaseCollectionWithUser) importDoc(ctx context.Context, docid strin
 
 	base.DebugfCtx(ctx, base.KeyImport, "Attempting to import doc %q...", base.UD(docid))
 	importStartTime := time.Now()
+	defer func() {
+		db.dbStats().SharedBucketImport().ImportProcessingTime.Add(time.Since(importStartTime).Nanoseconds())
+	}()
 
 	if existingDoc == nil {
 		return nil, base.RedactErrorf("No existing doc present when attempting to import %s", base.UD(docid))
@@ -340,7 +343,6 @@ func (db *DatabaseCollectionWithUser) importDoc(ctx context.Context, docid strin
 		db.dbStats().SharedBucketImport().ImportCount.Add(1)
 		db.collectionStats.ImportCount.Add(1)
 		db.dbStats().SharedBucketImport().ImportHighSeq.Set(int64(docOut.SyncData.Sequence))
-		db.dbStats().SharedBucketImport().ImportProcessingTime.Add(time.Since(importStartTime).Nanoseconds())
 		base.Audit(ctx, base.AuditIDDocumentImport, base.AuditFields{
 			base.AuditFieldDocID:      docid,
 			base.AuditFieldDocVersion: newRev,
