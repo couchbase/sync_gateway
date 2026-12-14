@@ -2697,7 +2697,11 @@ func TestOpenIDConnectIssuerChange(t *testing.T) {
 	tb1 := base.GetTestBucket(t)
 	defer tb1.Close(ctx)
 	rt1Config := RestTesterConfig{
-		DatabaseConfig:   &DatabaseConfig{DbConfig: DbConfig{}},
+		DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
+			Unsupported: &db.UnsupportedOptions{
+				OidcTestProvider: &db.OidcTestProviderOptions{Enabled: true},
+			},
+		}},
 		CustomTestBucket: tb1,
 	}
 	rt1 := NewRestTesterDefaultCollection(t, &rt1Config) // CBG-2618: fix collection channel access
@@ -2855,7 +2859,7 @@ func TestPutDBConfigOIDC(t *testing.T) {
 	resp = BootstrapAdminRequest(t, sc, http.MethodPut, "/db/_config?disable_oidc_validation=true", invalidOIDCConfig)
 	resp.RequireStatus(http.StatusCreated)
 
-	// Now check with a valid OIDC issuer
+	// Enable the test provider and point an OIDC provider at it in the same update
 	validOIDCConfig := fmt.Sprintf(
 		`{
 			"bucket": "%s",

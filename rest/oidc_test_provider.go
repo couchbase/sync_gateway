@@ -145,13 +145,14 @@ type AuthState struct {
 
 var authCodeTokenMap = make(map[string]AuthState)
 
+var errOidcTestProviderDisabled = base.NewHTTPError(http.StatusForbidden, "OIDC test provider is not enabled")
+
 /*
  * Returns the OpenID provider configuration info
  */
 func (h *handler) handleOidcProviderConfiguration() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	issuerUrl := issuerUrl(h)
@@ -192,9 +193,8 @@ type AuthorizeParameters struct {
  * which is part of an internal authentication flow
  */
 func (h *handler) handleOidcTestProviderAuthorize() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	requestParams := h.rq.URL.RawQuery
@@ -255,9 +255,8 @@ type OidcTokenResponse struct {
  * Return tokens for Auth code flow
  */
 func (h *handler) handleOidcTestProviderToken() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	base.InfofCtx(h.ctx(), base.KeyAuth, "handleOidcTestProviderToken() called")
@@ -278,9 +277,8 @@ func (h *handler) handleOidcTestProviderToken() error {
  * Return public certificates for signing keys
  */
 func (h *handler) handleOidcTestProviderCerts() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	base.InfofCtx(h.ctx(), base.KeyAuth, "handleOidcTestProviderCerts() called")
@@ -314,9 +312,8 @@ func (h *handler) handleOidcTestProviderCerts() error {
  * Return an OAuth 2.0 Authorization Response
  */
 func (h *handler) handleOidcTestProviderAuthenticate() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	requestParams := h.getQueryValues()
