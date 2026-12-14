@@ -947,7 +947,7 @@ func TestUserDeleteDuringChangesWithAccess(t *testing.T) {
 	// TODO: sleep required to ensure the changes feed iteration starts before the delete gets processed.
 	time.Sleep(500 * time.Millisecond)
 	rt.SendAdminRequest("PUT", "/{{.keyspace}}/bernard_doc1", `{"type":"setaccess", "owner":"bernard","channel":"foo"}`)
-	rt.SendAdminRequest("DELETE", "/db/_user/bernard", "")
+	rt.DeleteUser("bernard")
 	rt.SendAdminRequest("PUT", "/{{.keyspace}}/manny_doc1", `{"type":"setaccess", "owner":"manny","channel":"bar"}`)
 	rt.SendAdminRequest("PUT", "/{{.keyspace}}/bernard_doc2", `{"type":"general", "channel":"foo"}`)
 
@@ -2017,9 +2017,7 @@ func TestDisabledUser(t *testing.T) {
 	response = rt.SendUserRequestWithHeaders(http.MethodGet, "/{{.db}}/", "", nil, username, "incorrectpassword")
 	RequireStatus(t, response, http.StatusUnauthorized)
 
-	// disable user
-	response = rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, `{"disabled":true}`)
-	RequireStatus(t, response, http.StatusOK)
+	rt.DisableUser(username)
 
 	response = rt.SendUserRequest(http.MethodGet, "/{{.db}}/", "", username)
 	RequireStatus(t, response, http.StatusUnauthorized)

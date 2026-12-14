@@ -3333,11 +3333,6 @@ func TestBlipDatabaseClose(t *testing.T) {
 				Username: alice,
 			})
 		defer btc.Close()
-		var blipContextClosed atomic.Bool
-		btcRunner.clients[btc.id].pullReplication.bt.blipContext.OnExitCallback = func() {
-			log.Printf("on exit callback invoked")
-			blipContextClosed.Store(true)
-		}
 
 		// put a doc, and make sure blip connection is established
 		markerDoc := "markerDoc"
@@ -3349,9 +3344,7 @@ func TestBlipDatabaseClose(t *testing.T) {
 
 		RequireStatus(t, rt.SendAdminRequest(http.MethodDelete, "/{{.db}}/", ""), http.StatusOK)
 
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.True(c, blipContextClosed.Load())
-		}, time.Second*10, time.Millisecond*100)
+		btcRunner.WaitForPullDisconnected(btc.id)
 	})
 }
 
@@ -3394,10 +3387,6 @@ func TestBlipDisconnectOnDbOffline(t *testing.T) {
 					})
 				defer btc.Close()
 
-				var blipPullContextClosed atomic.Bool
-				btcRunner.clients[btc.id].pullReplication.bt.blipContext.OnExitCallback = func() {
-					blipPullContextClosed.Store(true)
-				}
 				// add some replication activity
 				markerDoc := "markerDoc"
 				markerDocVersion := rt.PutDoc(markerDoc, `{"mark": "doc"}`)
@@ -3406,9 +3395,7 @@ func TestBlipDisconnectOnDbOffline(t *testing.T) {
 				btcRunner.WaitForVersion(btc.id, markerDoc, markerDocVersion)
 
 				rt.TakeDbOffline()
-				require.EventuallyWithT(t, func(c *assert.CollectT) {
-					assert.True(c, blipPullContextClosed.Load())
-				}, time.Second*10, time.Millisecond*100)
+				btcRunner.WaitForPullDisconnected(btc.id)
 			})
 		}
 	})
@@ -3542,17 +3529,11 @@ func TestChangesFeedExitDisconnect(t *testing.T) {
 			&BlipTesterClientOpts{Username: alice},
 		)
 		defer btc.Close()
-		var blipContextClosed atomic.Bool
-		btcRunner.clients[btc.id].pullReplication.bt.blipContext.OnExitCallback = func() {
-			blipContextClosed.Store(true)
-		}
 
 		shouldChannelQueryError.Store(true)
 		btcRunner.StartPull(btc.id)
 
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			assert.True(c, blipContextClosed.Load())
-		}, time.Second*10, time.Millisecond*100)
+		btcRunner.WaitForPullDisconnected(btc.id)
 	})
 }
 
