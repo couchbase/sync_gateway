@@ -2604,7 +2604,7 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 				}
 
 				assert.Greater(t, importStats.ImportProcessingTime.Value(), timeBefore)
-				assert.Equal(t, importStats.ImportAttemptCount.Value(), attemptsBefore)
+				assert.Equal(t, attemptsBefore+1, importStats.ImportAttemptCount.Value())
 				expectedCount := countBefore
 				if tc.expectImport {
 					expectedCount++

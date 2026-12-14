@@ -128,7 +128,7 @@ func (db *DatabaseCollectionWithUser) importDoc(ctx context.Context, docid strin
 	defer func() {
 		importStats := db.dbStats().SharedBucketImport()
 		importStats.ImportAttemptCount.Add(1)
-		db.dbStats().SharedBucketImport().ImportProcessingTime.Add(time.Since(importStartTime).Nanoseconds())
+		importStats.ImportProcessingTime.Add(time.Since(importStartTime).Nanoseconds())
 	}()
 
 	if existingDoc == nil {
