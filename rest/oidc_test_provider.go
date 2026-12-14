@@ -143,7 +143,7 @@ type AuthState struct {
 	IdentityTokenFormat identityTokenFormat
 }
 
-var authCodeTokenMap = make(map[string]AuthState)
+var authCodeTokenMap base.SyncMap[string, AuthState]
 
 /*
  * Returns the OpenID provider configuration info
@@ -346,12 +346,12 @@ func (h *handler) handleOidcTestProviderAuthenticate() error {
 
 	// Generate the return code by base64 encoding the username
 	code := base64.StdEncoding.EncodeToString([]byte(username))
-	authCodeTokenMap[username] = AuthState{
+	authCodeTokenMap.Store(username, AuthState{
 		CallbackURL:         redirectURI,
 		TokenTTL:            tokenDuration,
 		Scopes:              scopeMap,
 		IdentityTokenFormat: identityTokenFormat(idTokenFormat),
-	}
+	})
 
 	locationURL, err := url.Parse(redirectURI)
 	if err != nil {
@@ -484,7 +484,7 @@ func handleAuthCodeRequest(h *handler) error {
 	}
 
 	// Check for subject in map of known authenticated users
-	authState, ok := authCodeTokenMap[string(subject)]
+	authState, ok := authCodeTokenMap.Load(string(subject))
 	if !ok {
 		return base.HTTPErrorf(http.StatusBadRequest, "OIDC Invalid Auth Token: %v", code)
 	}
@@ -497,15 +497,14 @@ func handleRefreshTokenRequest(h *handler) error {
 
 	// extract the subject from the refresh token
 	subject, err := extractSubjectFromRefreshToken(h.ctx(), refreshToken)
-
-	// Check for subject in map of known authenticated users
-	authState, ok := authCodeTokenMap[subject]
-	if !ok {
-		return base.HTTPErrorf(http.StatusBadRequest, "OIDC Invalid Refresh Token: %v", refreshToken)
-	}
-
 	if err != nil {
 		return err
+	}
+
+	// Check for subject in map of known authenticated users
+	authState, ok := authCodeTokenMap.Load(subject)
+	if !ok {
+		return base.HTTPErrorf(http.StatusBadRequest, "OIDC Invalid Refresh Token: %v", refreshToken)
 	}
 	return writeTokenResponse(h, subject, issuerUrl(h), authState, TokenRequestRefresh)
 }
