@@ -116,7 +116,7 @@ func TestBlipOneShotChangesSubscription(t *testing.T) {
 				if tc.docIDFilter {
 					pullOpts.DocIDs = expectedDocIDs
 				}
-				batches := btcRunner.OneshotPull(btc.id, pullOpts)
+				batches := btcRunner.RunOneshotPull(btc.id, pullOpts)
 				require.GreaterOrEqual(t, len(batches), 2)
 				require.Equal(t, expectedDocIDs, changesDocIDs(batches))
 
@@ -1765,7 +1765,7 @@ func TestRemovedMessageWithAlternateAccess(t *testing.T) {
 		assert.Equal(t, "doc", changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
+		_ = btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		version = rt.UpdateDoc(docID, version, `{"channels": ["B"]}`)
 
@@ -1773,7 +1773,7 @@ func TestRemovedMessageWithAlternateAccess(t *testing.T) {
 		assert.Equal(t, docID, changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
+		_ = btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		version = rt.UpdateDoc(docID, version, `{"channels": []}`)
 		const docMarker = "docmarker"
@@ -1789,7 +1789,7 @@ func TestRemovedMessageWithAlternateAccess(t *testing.T) {
 		assert.Equal(t, "1-999bcad4aab47f0a8a24bd9d3598060c", changes.Results[1].Changes[0]["rev"])
 		assert.False(t, changes.Results[1].Revoked)
 
-		blipChanges := slices.Concat(btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})...)
+		blipChanges := slices.Concat(btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})...)
 		require.Len(t, blipChanges, 3)
 		assert.Equal(t, "doc", blipChanges[0].DocID)
 		assert.Equal(t, uint(4), blipChanges[0].DeletedFlags) // rev 2 of doc, sent as removal from channel A
@@ -1837,7 +1837,7 @@ func TestRemovedMessageWithAlternateAccessAndChannelFilteredReplication(t *testi
 		assert.Equal(t, docID, changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
+		_ = btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		version = rt.UpdateDoc(docID, version, `{"channels": ["C"]}`)
 		rt.WaitForPendingChanges()
@@ -1847,7 +1847,7 @@ func TestRemovedMessageWithAlternateAccessAndChannelFilteredReplication(t *testi
 		assert.Equal(t, docID, changes.Results[0].ID)
 		RequireChangeRev(t, version, changes.Results[0].Changes[0], db.ChangesVersionTypeRevTreeID)
 
-		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Channels: "A", Since: "0"})
+		_ = btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Channels: "A", Since: "0"})
 
 		_ = rt.UpdateDoc(docID, version, `{"channels": ["B"]}`)
 		markerID := "docmarker"
@@ -1859,7 +1859,7 @@ func TestRemovedMessageWithAlternateAccessAndChannelFilteredReplication(t *testi
 		assert.Equal(t, "doc", changes.Results[0].ID)
 		assert.Equal(t, markerID, changes.Results[1].ID)
 
-		blipChanges := slices.Concat(btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Channels: "A", Since: "0"})...)
+		blipChanges := slices.Concat(btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Channels: "A", Since: "0"})...)
 		require.Len(t, blipChanges, 1)
 		require.Equal(t, "docmarker", blipChanges[0].DocID)
 		require.Zero(t, blipChanges[0].DeletedFlags)

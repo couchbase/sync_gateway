@@ -2332,7 +2332,7 @@ func TestRevocationMessage(t *testing.T) {
 		_ = rt.PutDoc("doc", `{"channels": "A"}`)
 
 		rt.WaitForPendingChanges()
-		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
+		_ = btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		// The blip connection caches the user, and only reloads it once the caching feed notifies on
 		// the user doc - the change cache catching up is not enough to guarantee that has happened.
@@ -2350,7 +2350,7 @@ func TestRevocationMessage(t *testing.T) {
 
 		// Start a pull since 5 to receive revocation and removal
 		rt.WaitForPendingChanges()
-		batches := btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "5"})
+		batches := btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: "5"})
 		require.Len(t, changesDocIDs(batches), 2)
 		require.Equal(t, map[string]uint{
 			"doc":  2, // revoked
@@ -2388,7 +2388,7 @@ func TestRevocationNoRev(t *testing.T) {
 		firstOneShotSinceSeq := rt.GetDocumentSequence("doc")
 
 		rt.WaitForPendingChanges()
-		_ = btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
+		_ = btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: "0"})
 
 		// The blip connection caches the user, and only reloads it once the caching feed notifies on
 		// the user doc - the change cache catching up is not enough to guarantee that has happened.
@@ -2402,7 +2402,7 @@ func TestRevocationNoRev(t *testing.T) {
 		rt.WaitForPendingChanges()
 
 		lastSeqStr := strconv.FormatUint(firstOneShotSinceSeq, 10)
-		batches := btcRunner.OneshotPull(btc.id, BlipTesterPullOptions{Since: lastSeqStr})
+		batches := btcRunner.RunOneshotPull(btc.id, BlipTesterPullOptions{Since: lastSeqStr})
 		require.Equal(t, []string{docID}, changesDocIDs(batches))
 		require.Equal(t, map[string]uint{docID: 2}, changesDeletedFlags(batches)) // revoked
 	})

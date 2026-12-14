@@ -1652,14 +1652,14 @@ func changesDocIDs(batches [][]blipChangesRow) []string {
 	return docIDs
 }
 
-// OneshotPull starts a one-shot pull and blocks until the pull ends, then returns the changes batches of the pull
+// RunOneshotPull starts a one-shot pull and blocks until the pull ends, then returns the changes batches of the pull
 // without its caught-up message. The pull ends when Sync Gateway sends the caught-up message (an empty changes message)
-// and the client has every non-revoked doc of the pull at the version in its changes row, or at a version that dominates
-// it. Any earlier pull on this
+// and has answered every requested changes row: the client has the doc at the version in the row (directly or by a
+// replacement rev) or at a version that dominates it, or Sync Gateway sent a norev for it. Any earlier pull on this
 // client must have ended, because the caught-up messages are counted to tell the pulls apart.
-func (btcc *BlipTesterCollectionClient) OneshotPull(options BlipTesterPullOptions) [][]blipChangesRow {
+func (btcc *BlipTesterCollectionClient) RunOneshotPull(options BlipTesterPullOptions) [][]blipChangesRow {
 	btcc.TB().Helper()
-	require.False(btcc.TB(), options.Continuous, "OneshotPull does not support continuous pulls")
+	require.False(btcc.TB(), options.Continuous, "RunOneshotPull does not support continuous pulls")
 	pullCount := 1
 	for _, batch := range btcc.GetChangesBatches() {
 		if batch[0].CaughtUp {
@@ -1686,7 +1686,13 @@ func (btcc *BlipTesterCollectionClient) OneshotPull(options BlipTesterPullOption
 			versions[row.DocID] = version
 		}
 	}
-	btcc.WaitForVersions(versions)
+	require.EventuallyWithT(btcc.TB(), func(c *assert.CollectT) {
+		maps.DeleteFunc(versions, func(docID string, version DocVersion) bool {
+			_, _, found := btcc.GetVersion(docID, version)
+			return found || len(btcc.pullNoRevMessages(docID, version)) > 0
+		})
+		assert.Empty(c, versions, "documents not received at expected versions or as a norev")
+	}, 10*time.Second, 5*time.Millisecond)
 	return batches
 }
 
@@ -2288,34 +2294,42 @@ func (btcc *BlipTesterCollectionClient) WaitForPullRevMessage(docID string, vers
 func (btcc *BlipTesterCollectionClient) WaitForPullNoRevMessage(docID string, version DocVersion) *blip.Message {
 	btcc.TB().Helper()
 	var msg *blip.Message
-	var lookupVersion DocVersion
-	if btcc.UseHLV() && !version.CV.IsEmpty() {
-		lookupVersion = DocVersion{CV: version.CV}
-	} else {
-		lookupVersion = DocVersion{RevTreeID: version.RevTreeID}
-	}
 	require.EventuallyWithT(btcc.TB(), func(c *assert.CollectT) {
-		var matches []*blip.Message
-		for _, m := range btcc.parent.pullReplication.GetMessages() {
-			if m.Profile() != db.MessageNoRev || m.Properties[db.NorevMessageId] != docID {
-				continue
-			}
-			var incomingVersion DocVersion
-			if btcc.UseHLV() {
-				_, incomingVersion = btcc.parent.getVersionsFromRevMessage(m)
-			} else {
-				incomingVersion = DocVersion{RevTreeID: m.Properties[db.NorevMessageRev]}
-			}
-			if incomingVersion == lookupVersion {
-				matches = append(matches, m)
-			}
-		}
+		matches := btcc.pullNoRevMessages(docID, version)
 		if !assert.Len(c, matches, 1, "expected exactly one norev message for docID %q version %v in pull replication messages, got %d", docID, version, len(matches)) {
 			return
 		}
 		msg = matches[0]
 	}, 10*time.Second, 5*time.Millisecond, "BlipTesterClient timed out waiting for pull norev message")
 	return msg
+}
+
+// pullNoRevMessages returns the norev messages that the pull replication of this collection received for docID at
+// version.
+func (btcc *BlipTesterCollectionClient) pullNoRevMessages(docID string, version DocVersion) []*blip.Message {
+	var lookupVersion DocVersion
+	if btcc.UseHLV() && !version.CV.IsEmpty() {
+		lookupVersion = DocVersion{CV: version.CV}
+	} else {
+		lookupVersion = DocVersion{RevTreeID: version.RevTreeID}
+	}
+	var matches []*blip.Message
+	for _, m := range btcc.parent.pullReplication.GetMessages() {
+		if m.Profile() != db.MessageNoRev || m.Properties[db.NorevMessageId] != docID ||
+			btcc.parent.getCollectionClientFromMessage(m) != btcc {
+			continue
+		}
+		var incomingVersion DocVersion
+		if btcc.UseHLV() {
+			_, incomingVersion = btcc.parent.getVersionsFromRevMessage(m)
+		} else {
+			incomingVersion = DocVersion{RevTreeID: m.Properties[db.NorevMessageRev]}
+		}
+		if incomingVersion == lookupVersion {
+			matches = append(matches, m)
+		}
+	}
+	return matches
 }
 
 // GetPullRevMessage returns the last successful rev message that wrote the given docID/DocVersion on the client.
@@ -2452,11 +2466,11 @@ func (btcRunner *BlipTestClientRunner) GetChangesBatches(clientID uint32) [][]bl
 	return btcRunner.SingleCollection(clientID).GetChangesBatches()
 }
 
-// OneshotPull calls BlipTesterCollectionClient.OneshotPull for the single collection of the client.
-func (btcRunner *BlipTestClientRunner) OneshotPull(clientID uint32, options BlipTesterPullOptions) [][]blipChangesRow {
+// RunOneshotPull calls BlipTesterCollectionClient.RunOneshotPull for the single collection of the client.
+func (btcRunner *BlipTestClientRunner) RunOneshotPull(clientID uint32, options BlipTesterPullOptions) [][]blipChangesRow {
 	btcc := btcRunner.SingleCollection(clientID)
 	btcc.TB().Helper()
-	return btcc.OneshotPull(options)
+	return btcc.RunOneshotPull(options)
 }
 
 func (btcRunner *BlipTestClientRunner) StopPush(clientID uint32) {
