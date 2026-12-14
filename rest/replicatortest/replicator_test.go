@@ -3056,6 +3056,40 @@ func TestReplicatorReconnectAfterRemoteDrop(t *testing.T) {
 	}
 }
 
+// TestReplicatorRemoteUserDisabled checks that disabling the remote user stops a running replication: the passive
+// peer closes the connection and the active peer keeps failing to reconnect.
+func TestReplicatorRemoteUserDisabled(t *testing.T) {
+	base.RequireNumTestBuckets(t, 2)
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyReplicate, base.KeyHTTP)
+
+	for _, direction := range []db.ActiveReplicatorDirection{db.ActiveReplicatorTypePull, db.ActiveReplicatorTypePush} {
+		t.Run(string(direction), func(t *testing.T) {
+			activeRT, passiveRT, passiveURL := newReconnectTestPeers(t, base.TestsUseNamedCollections())
+			ar, stats := newReconnectTestReplicator(t, activeRT, direction, passiveURL)
+			ctx := activeRT.Context()
+
+			require.NoError(t, ar.Start(ctx))
+			requireReplicatorState(t, ar, db.ReplicationStateRunning)
+			requireDocReplicates(t, direction, activeRT, passiveRT)
+
+			passiveRT.DisableUser("alice")
+			source, target := activeRT, passiveRT
+			if direction == db.ActiveReplicatorTypePull {
+				source, target = passiveRT, activeRT
+			}
+			// a push only reaches the passive peer's user check when it sends a rev
+			source.PutDoc("afterDisable", `{"channels": ["alice"]}`)
+
+			requireReplicatorState(t, ar, db.ReplicationStateReconnecting)
+			// two more attempts guarantee one started and failed after the doc was written
+			base.RequireStatGreaterThan(t, stats.NumConnectAttempts, stats.NumConnectAttempts.Value()+1)
+			_, lastError := ar.State(ctx)
+			assert.Contains(t, lastError, "401")
+			rest.RequireStatus(t, target.SendAdminRequest(http.MethodGet, "/{{.keyspace}}/afterDisable", ""), http.StatusNotFound)
+		})
+	}
+}
+
 // newReconnectTestPeers creates an active and a passive RestTester, using a named collection if collections is true.
 // The passive peer has a user alice with access to all channels, and passiveURL is its public URL for alice.
 func newReconnectTestPeers(t *testing.T, collections bool) (activeRT, passiveRT *rest.RestTester, passiveURL *url.URL) {

@@ -9,13 +9,16 @@
 package rest
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
 	"github.com/couchbase/sync_gateway/db"
+	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
+	"github.com/couchbase/sync_gateway/testing/sgtest"
 )
 
 // updateUserChannels grants username exactly the given channel set via the admin API.
@@ -316,4 +319,152 @@ func TestBlipOneShotPullGrantMidConnection(t *testing.T) {
 		btcRunner.StartOneshotPull(client.id)
 		btcRunner.WaitForVersion(client.id, "deferredDoc", deferredDoc)
 	})
+}
+
+// TestOpenConnectionsUserDisabledOrDeleted checks that connections opened before a user is disabled or deleted stop
+// serving that user once the change is picked up.
+func TestOpenConnectionsUserDisabledOrDeleted(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg, base.KeyChanges)
+
+	rt := NewRestTester(t, &RestTesterConfig{SyncFn: channels.DocChannelsSyncFunction})
+	defer rt.Close()
+
+	type userOperation int
+	const (
+		disableUser userOperation = iota
+		deleteUser
+	)
+	testCases := []struct {
+		name      string
+		username  string
+		operation userOperation
+	}{
+		{name: "disabled", username: "alice", operation: disableUser},
+		{name: "deleted", username: "bob", operation: deleteUser},
+		{name: "guest disabled", username: base.GuestUsername, operation: disableUser},
+	}
+
+	const docBody = `{"channels":["chan"]}`
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Run("continuous BLIP pull", func(t *testing.T) {
+				btcRunner := NewBlipTesterClientRunner(t)
+				btcRunner.Run(func(t *testing.T) {
+					expectedDoc := sgtest.SafeDocumentName(t, t.Name()+"_expected")
+					unexpectedDoc := sgtest.SafeDocumentName(t, t.Name()+"_unexpected")
+					rt.CreateUser(testCase.username, []string{"chan"})
+					defer rt.SendAdminRequest(http.MethodDelete, "/{{.db}}/_user/"+testCase.username, "")
+					btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{Username: testCase.username})
+					defer btc.Close()
+
+					expectedVersion := rt.PutDoc(expectedDoc, docBody)
+					btcRunner.StartPull(btc.id)
+					btcRunner.WaitForVersion(btc.id, expectedDoc, expectedVersion)
+
+					switch testCase.operation {
+					case disableUser:
+						rt.DisableUser(testCase.username)
+					case deleteUser:
+						rt.DeleteUser(testCase.username)
+					default:
+						require.FailNow(t, "unknown user operation", "%d", testCase.operation)
+					}
+					unexpectedVersion := rt.PutDoc(unexpectedDoc, docBody)
+
+					btcRunner.WaitForPullDisconnected(btc.id)
+					_, found := btcRunner.GetVersion(btc.id, unexpectedDoc, unexpectedVersion)
+					require.False(t, found, "document written after the user was %s was replicated", testCase.name)
+				})
+			})
+
+			t.Run("push-only BLIP", func(t *testing.T) {
+				btcRunner := NewBlipTesterClientRunner(t)
+				btcRunner.Run(func(t *testing.T) {
+					expectedDoc := sgtest.SafeDocumentName(t, t.Name()+"_expected")
+					unexpectedDoc := sgtest.SafeDocumentName(t, t.Name()+"_unexpected")
+					rt.CreateUser(testCase.username, []string{"chan"})
+					defer rt.SendAdminRequest(http.MethodDelete, "/{{.db}}/_user/"+testCase.username, "")
+					btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{Username: testCase.username})
+					defer btc.Close()
+
+					_, err := btcRunner.PushRev(btc.id, expectedDoc, nil, []byte(docBody))
+					require.NoError(t, err)
+
+					userWaiter := rt.NewUserWaiter(testCase.username)
+					switch testCase.operation {
+					case disableUser:
+						rt.DisableUser(testCase.username)
+					case deleteUser:
+						rt.DeleteUser(testCase.username)
+					default:
+						require.FailNow(t, "unknown user operation", "%d", testCase.operation)
+					}
+					db.WaitForUserWaiterChange(t, userWaiter)
+
+					_, err = btcRunner.PushRev(btc.id, unexpectedDoc, nil, []byte(docBody))
+					require.Error(t, err)
+					btcRunner.WaitForPushDisconnected(btc.id)
+					RequireStatus(t, rt.SendAdminRequest(http.MethodGet, "/{{.keyspace}}/"+unexpectedDoc, ""), http.StatusNotFound)
+				})
+			})
+
+			t.Run("continuous _changes", func(t *testing.T) {
+				expectedDoc := sgtest.SafeDocumentName(t, t.Name()+"_expected")
+				unexpectedDoc := sgtest.SafeDocumentName(t, t.Name()+"_unexpected")
+				rt.CreateUser(testCase.username, []string{"chan"})
+				defer rt.SendAdminRequest(http.MethodDelete, "/{{.db}}/_user/"+testCase.username, "")
+				rt.PutDoc(expectedDoc, docBody)
+
+				caughtUpStat := rt.GetDatabase().DbStats.CBLReplicationPull().NumPullReplCaughtUp
+				caughtUpCount := caughtUpStat.Value()
+				feed := rt.StartContinuousChanges("/{{.keyspace}}/_changes?feed=continuous&since=0", testCase.username)
+				base.RequireStatGreaterThan(t, caughtUpStat, caughtUpCount)
+
+				switch testCase.operation {
+				case disableUser:
+					rt.DisableUser(testCase.username)
+				case deleteUser:
+					rt.DeleteUser(testCase.username)
+				default:
+					require.FailNow(t, "unknown user operation", "%d", testCase.operation)
+				}
+				rt.PutDoc(unexpectedDoc, docBody)
+
+				changes := ChangesResults{Results: feed.RequireEnded("continuous _changes feed was not closed after the user was %s", testCase.name)}
+				assert.True(t, changes.IsSent(expectedDoc))
+				assert.False(t, changes.IsSent(unexpectedDoc))
+			})
+
+			t.Run("longpoll _changes", func(t *testing.T) {
+				unexpectedDoc := sgtest.SafeDocumentName(t, t.Name()+"_unexpected")
+				rt.CreateUser(testCase.username, []string{"chan"})
+				defer rt.SendAdminRequest(http.MethodDelete, "/{{.db}}/_user/"+testCase.username, "")
+				rt.WaitForPendingChanges()
+				since := rt.GetChanges("/{{.keyspace}}/_changes", testCase.username).Last_Seq
+				caughtUpStat := rt.GetDatabase().DbStats.CBLReplicationPull().NumPullReplCaughtUp
+				caughtUpCount := caughtUpStat.Value()
+
+				var changes ChangesResults
+				feedDone := make(chan struct{})
+				go func() {
+					defer close(feedDone)
+					changes = rt.PostChanges("/{{.keyspace}}/_changes", fmt.Sprintf(`{"since":"%s", "feed":"longpoll"}`, since), testCase.username)
+				}()
+				base.RequireStatGreaterThan(t, caughtUpStat, caughtUpCount)
+
+				switch testCase.operation {
+				case disableUser:
+					rt.DisableUser(testCase.username)
+				case deleteUser:
+					rt.DeleteUser(testCase.username)
+				default:
+					require.FailNow(t, "unknown user operation", "%d", testCase.operation)
+				}
+				rt.PutDoc(unexpectedDoc, docBody)
+
+				base.RequireChanClosed(t, feedDone, "longpoll _changes feed was not closed after the user was %s", testCase.name)
+				assert.False(t, changes.IsSent(unexpectedDoc))
+			})
+		})
+	}
 }
