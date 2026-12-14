@@ -126,6 +126,8 @@ func (db *DatabaseCollectionWithUser) importDoc(ctx context.Context, docid strin
 	base.DebugfCtx(ctx, base.KeyImport, "Attempting to import doc %q...", base.UD(docid))
 	importStartTime := time.Now()
 	defer func() {
+		importStats := db.dbStats().SharedBucketImport()
+		importStats.ImportAttemptCount.Add(1)
 		db.dbStats().SharedBucketImport().ImportProcessingTime.Add(time.Since(importStartTime).Nanoseconds())
 	}()
 

@@ -2980,7 +2980,7 @@
                "steppedLine": false,
                "targets": [
                   {
-                     "expr": "(sgw_shared_bucket_import_import_processing_time{instance=~\"$instance\",database=~\"$database\"})/(sgw_shared_bucket_import_import_count{instance=~\"$instance\",database=~\"$database\"})",
+					  "expr": "increase(sgw_shared_bucket_import_import_processing_time{instance=~\"$instance\",database=~\"$database\"}[$interval]) /\n          increase(sgw_shared_bucket_import_import_attempt_count{instance=~\"$instance\",database=~\"$database\"}[$interval])",
                      "format": "time_series",
                      "intervalFactor": 2,
                      "legendFormat": "{{ database }}",
@@ -2990,7 +2990,7 @@
                "thresholds": [ ],
                "timeFrom": null,
                "timeShift": null,
-               "title": "Processing time per import",
+			   "title": "Processing time per import attempt",
                "tooltip": {
                   "shared": true,
                   "sort": 0,

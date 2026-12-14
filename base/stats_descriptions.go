@@ -424,6 +424,8 @@ const (
 
 	ImportErrorCountDesc = "The total number of errors arising as a result of a document import."
 
+	ImportAttemptCountDesc = "The total number of document imports processed, including imports that were cancelled or failed. Divide import_processing_time by this stat to get the average time per import."
+
 	ImportHighSeqDesc = "The highest sequence number value imported."
 
 	ImportPartitionsDesc = "The total number of import partitions."

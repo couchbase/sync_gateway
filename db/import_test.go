@@ -1367,7 +1367,7 @@ func TestImportCancelOnDocWithCorruptSequenceOverImportFeed(t *testing.T) {
 	base.LongRunningTest(t)
 
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyImport, base.KeyCRUD)
-	db, ctx := setupTestDBWithOptionsAndImport(t, nil, DatabaseContextOptions{})
+	db, ctx := setupTestDBWithOptionsAndImport(t, base.GetTestBucket(t).LeakyBucketClone(slowImportWritesConfig()), DatabaseContextOptions{})
 	defer db.Close(ctx)
 
 	// create a sequence much higher than _syc:seqs value
@@ -1425,7 +1425,7 @@ func TestImportCancelOnDocWithCorruptSequenceOndemand(t *testing.T) {
 	base.SetUpTestLogging(t, base.LevelInfo, base.KeyImport, base.KeyCRUD)
 	tb := base.GetTestBucket(t)
 	defer tb.Close(base.TestCtx(t))
-	db, ctx := setupTestDBForBucket(t, tb)
+	db, ctx := setupTestDBForBucket(t, tb.LeakyBucketClone(slowImportWritesConfig()))
 	key := t.Name()
 
 	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
@@ -1509,7 +1509,7 @@ func TestGetDocSyncDataOnImportCancelled(t *testing.T) {
 
 	docID := t.Name()
 
-	db, ctx := SetupTestLeakyDBWithCacheOptions(t, DefaultCacheOptions(), base.LeakyBucketConfig{})
+	db, ctx := SetupTestLeakyDBWithCacheOptions(t, DefaultCacheOptions(), slowImportWritesConfig())
 	defer db.Close(ctx)
 
 	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
@@ -2538,8 +2538,9 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 			t.Run(tc.name+"/"+modeName, func(t *testing.T) {
 				base.SetUpTestLogging(t, base.LevelDebug, base.KeyCRUD, base.KeyImport)
 
-				// leaky bucket behaves like a normal one until a callback is set, which the cas retry case does
-				db, ctx := SetupTestLeakyDBWithCacheOptions(t, DefaultCacheOptions(), base.LeakyBucketConfig{})
+				// the leaky bucket Setup makes each import last long enough to be timed on Windows, and lets the cas
+				// retry case write mid-import
+				db, ctx := SetupTestLeakyDBWithCacheOptions(t, DefaultCacheOptions(), slowImportWritesConfig())
 				defer db.Close(ctx)
 				collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
 				if tc.syncFn != "" {
@@ -2582,6 +2583,7 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 
 				importStats := db.DbStats.SharedBucketImport()
 				timeBefore := importStats.ImportProcessingTime.Value()
+				attemptsBefore := importStats.ImportAttemptCount.Value()
 				countBefore := importStats.ImportCount.Value()
 				casCancelBefore := importStats.ImportCancelCAS.Value()
 				var outcomeBefore int64
@@ -2602,6 +2604,7 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 				}
 
 				assert.Greater(t, importStats.ImportProcessingTime.Value(), timeBefore)
+				assert.Equal(t, importStats.ImportAttemptCount.Value(), attemptsBefore)
 				expectedCount := countBefore
 				if tc.expectImport {
 					expectedCount++
@@ -2616,5 +2619,14 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// slowImportWritesConfig makes every document write through Sync Gateway, including the write an import makes, take at
+// least 20ms. On Windows the monotonic clock only advances every 0.5-15.6ms, so a fast import can measure as 0ns and a
+// check that ImportProcessingTime went up would fail even though the import was timed.
+func slowImportWritesConfig() base.LeakyBucketConfig {
+	return base.LeakyBucketConfig{
+		WriteUpdateWithXattrsCallback: func(string) { time.Sleep(20 * time.Millisecond) },
 	}
 }

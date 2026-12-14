@@ -668,6 +668,8 @@ type CollectionStats struct {
 
 	// The total number of documents imported to this collection since Sync Gateway node startup.
 	ImportCount *SgwIntStat `json:"import_count"`
+	// The total number of document imports processed, including imports that were cancelled or failed.
+	ImportAttemptCount *SgwIntStat `json:"import_attempt_count"`
 
 	// The total number of documents read from this collection since Sync Gateway node startup (i.e. sending to a client)
 	NumDocReads *SgwIntStat `json:"num_doc_reads"`
@@ -978,6 +980,8 @@ type SharedBucketImportStats struct {
 	ImportCancelCAS *SgwIntStat `json:"import_cancel_cas"`
 	// The total number of errors arising as a result of a document import.
 	ImportErrorCount *SgwIntStat `json:"import_error_count"`
+	// The total number of document imports processed, including imports that were cancelled or failed.
+	ImportAttemptCount *SgwIntStat `json:"import_attempt_count"`
 	// The total time taken to process document imports, including imports that were cancelled or failed.
 	ImportProcessingTime *SgwIntStat `json:"import_processing_time"`
 	// The highest sequence number value imported.
@@ -2684,6 +2688,10 @@ func (d *DbStats) InitSharedBucketImportStats() error {
 		if err != nil {
 			return err
 		}
+		resUtil.ImportAttemptCount, err = NewIntStat(SubsystemSharedBucketImport, "import_attempt_count", StatUnitNoUnits, ImportAttemptCountDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.CounterValue, 0)
+		if err != nil {
+			return err
+		}
 		resUtil.ImportProcessingTime, err = NewIntStat(SubsystemSharedBucketImport, "import_processing_time", StatUnitNanoseconds, ImportProcessingTimeDesc, StatAddedVersion3dot0dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.GaugeValue, 0)
 		if err != nil {
 			return err
@@ -2709,6 +2717,7 @@ func (d *DbStats) unregisterSharedBucketImportStats() {
 	prometheus.Unregister(d.SharedBucketImportStats.ImportCount)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportCancelCAS)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportErrorCount)
+	prometheus.Unregister(d.SharedBucketImportStats.ImportAttemptCount)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportProcessingTime)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportHighSeq)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportPartitions)
