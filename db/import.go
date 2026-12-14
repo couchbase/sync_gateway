@@ -41,6 +41,7 @@ type importDocOptions struct {
 // Imports a document that was written by someone other than sync gateway, given the existing state of the doc in raw bytes
 func (db *DatabaseCollectionWithUser) ImportDocRaw(ctx context.Context, docid string, value []byte, xattrs map[string][]byte, importOpts importDocOptions, cas uint64) (docOut *Document, err error) {
 
+	defer db.recordImportAttempt(time.Now())
 	var body Body
 	if importOpts.isDelete {
 		body = Body{}
@@ -71,6 +72,7 @@ func (db *DatabaseCollectionWithUser) ImportDocRaw(ctx context.Context, docid st
 // Import a document, given the existing state of the doc in *document format.
 func (db *DatabaseCollectionWithUser) ImportDoc(ctx context.Context, docid string, existingDoc *Document, importOpts importDocOptions) (docOut *Document, err error) {
 
+	defer db.recordImportAttempt(time.Now())
 	if existingDoc == nil {
 		return nil, base.RedactErrorf("No existing doc present when attempting to import %s", base.UD(docid))
 	}
@@ -114,6 +116,15 @@ func (db *DatabaseCollectionWithUser) ImportDoc(ctx context.Context, docid strin
 	return db.importDoc(ctx, docid, existingDoc.Body(ctx), importOpts.expiry, importOpts.isDelete, importOpts.revSeqNo, existingBucketDoc, importOpts.mode)
 }
 
+// recordImportAttempt adds an import that started at startTime to the import stats. It is deferred by ImportDocRaw and
+// ImportDoc, which every import goes through, so that the time spent reading the document before importDoc runs is
+// counted, and imports that fail at any stage are counted the same way as successful ones.
+func (db *DatabaseCollectionWithUser) recordImportAttempt(startTime time.Time) {
+	importStats := db.dbStats().SharedBucketImport()
+	importStats.ImportAttemptCount.Add(1)
+	importStats.ImportProcessingTime.Add(time.Since(startTime).Nanoseconds())
+}
+
 // Import document
 //
 //	docid  - document key
@@ -124,13 +135,6 @@ func (db *DatabaseCollectionWithUser) ImportDoc(ctx context.Context, docid strin
 func (db *DatabaseCollectionWithUser) importDoc(ctx context.Context, docid string, body Body, expiry *uint32, isDelete bool, revNo uint64, existingDoc *sgbucket.BucketDocument, mode ImportMode) (docOut *Document, err error) {
 
 	base.DebugfCtx(ctx, base.KeyImport, "Attempting to import doc %q...", base.UD(docid))
-	importStartTime := time.Now()
-	defer func() {
-		importStats := db.dbStats().SharedBucketImport()
-		importStats.ImportAttemptCount.Add(1)
-		importStats.ImportProcessingTime.Add(time.Since(importStartTime).Nanoseconds())
-	}()
-
 	if existingDoc == nil {
 		return nil, base.RedactErrorf("No existing doc present when attempting to import %s", base.UD(docid))
 	} else if body == nil {

@@ -2498,6 +2498,10 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 		modes        []ImportMode
 		expectImport bool // whether ImportCount should go up
 		outcomeStat  func(stats *base.SharedBucketImportStats) *base.SgwIntStat
+		// beforeWrite is set when the import fails before it writes, so the slow writes can't make it last long enough
+		// to be timed on Windows. The attempt count, recorded together with the time, shows that it was still timed.
+		beforeWrite  bool
+		externalBody string // body of the external write that is imported, defaults to {"channels": "A"}
 	}{
 		{
 			name:         "success",
@@ -2528,6 +2532,15 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 			modes:        []ImportMode{ImportOnDemand},
 			expectImport: true,
 		},
+		{
+			// the body is valid JSON but not an object, so it can't be unmarshalled into a document body
+			name:         "non-object body",
+			externalBody: `["not", "an", "object"]`,
+			// an on-demand get fails to read the document before it starts an import, so only a feed import gets this far
+			modes:       []ImportMode{ImportFromFeed},
+			beforeWrite: true,
+			outcomeStat: func(s *base.SharedBucketImportStats) *base.SgwIntStat { return s.ImportErrorCount },
+		},
 	}
 	for _, tc := range testCases {
 		for _, mode := range tc.modes {
@@ -2554,7 +2567,11 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 				docID := sgtest.SafeDocumentName(t, t.Name())
 				_, doc, err := collection.Put(ctx, docID, Body{"type": "mobile", "channels": "A"})
 				require.NoError(t, err)
-				externalCas, err := collection.dataStore.WriteCas(ctx, docID, 0, doc.Cas, []byte(`{"channels": "A"}`), 0)
+				externalBody := tc.externalBody
+				if externalBody == "" {
+					externalBody = `{"channels": "A"}`
+				}
+				externalCas, err := collection.dataStore.WriteCas(ctx, docID, 0, doc.Cas, []byte(externalBody), 0)
 				require.NoError(t, err)
 
 				var event sgbucket.FeedEvent
@@ -2603,7 +2620,11 @@ func TestImportProcessingTimeIncludesFailedImports(t *testing.T) {
 					}
 				}
 
-				assert.Greater(t, importStats.ImportProcessingTime.Value(), timeBefore)
+				if tc.beforeWrite {
+					assert.GreaterOrEqual(t, importStats.ImportProcessingTime.Value(), timeBefore)
+				} else {
+					assert.Greater(t, importStats.ImportProcessingTime.Value(), timeBefore)
+				}
 				assert.Equal(t, attemptsBefore+1, importStats.ImportAttemptCount.Value())
 				expectedCount := countBefore
 				if tc.expectImport {

@@ -430,7 +430,7 @@ const (
 
 	ImportPartitionsDesc = "The total number of import partitions."
 
-	ImportProcessingTimeDesc = "The total time taken to process document imports, including imports that were cancelled or failed."
+	ImportProcessingTimeDesc = "The total time taken to process document imports, including imports that were cancelled or failed. Checks made before an import starts, such as rejecting invalid sync metadata, are not included."
 
 	ImportFeedProcessedCountDesc = "The total number of documents processed by import feed."
 )

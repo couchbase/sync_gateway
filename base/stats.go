@@ -668,8 +668,6 @@ type CollectionStats struct {
 
 	// The total number of documents imported to this collection since Sync Gateway node startup.
 	ImportCount *SgwIntStat `json:"import_count"`
-	// The total number of document imports processed, including imports that were cancelled or failed.
-	ImportAttemptCount *SgwIntStat `json:"import_attempt_count"`
 
 	// The total number of documents read from this collection since Sync Gateway node startup (i.e. sending to a client)
 	NumDocReads *SgwIntStat `json:"num_doc_reads"`
@@ -982,7 +980,7 @@ type SharedBucketImportStats struct {
 	ImportErrorCount *SgwIntStat `json:"import_error_count"`
 	// The total number of document imports processed, including imports that were cancelled or failed.
 	ImportAttemptCount *SgwIntStat `json:"import_attempt_count"`
-	// The total time taken to process document imports, including imports that were cancelled or failed.
+	// The total time taken to process document imports, including imports that were cancelled or failed. Checks made before an import starts, such as rejecting invalid sync metadata, are not included.
 	ImportProcessingTime *SgwIntStat `json:"import_processing_time"`
 	// The highest sequence number value imported.
 	ImportHighSeq *SgwIntStat `json:"import_high_seq"`
