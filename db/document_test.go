@@ -13,8 +13,11 @@ package db
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"log"
+	"maps"
 	"reflect"
+	"slices"
 	"testing"
 
 	sgbucket "github.com/couchbase/sg-bucket"
@@ -774,5 +777,61 @@ func TestAlignRevTreeHistory(t *testing.T) {
 				assert.True(t, doc.History[tc.expectedTombstone].Deleted)
 			}
 		})
+	}
+}
+
+func TestRedactRawSyncData(t *testing.T) {
+	const salt = "salt"
+	const numNames = 50
+	names := make([]string, 0, numNames)
+	for i := range numNames {
+		names = append(names, fmt.Sprintf("name%d", i))
+	}
+	hashedNames := make([]string, 0, numNames)
+	for _, name := range names {
+		hashedNames = append(hashedNames, base.Sha1HashString(name, salt))
+	}
+
+	// Map iteration order is random, so repeat to cover keys added during a range being revisited.
+	for range 100 {
+		sd := SyncData{
+			Channels:            channels.ChannelMap{},
+			Access:              UserAccessMap{},
+			RoleAccess:          UserAccessMap{},
+			AttachmentsPre4dot0: AttachmentsMeta{},
+		}
+		for _, name := range names {
+			sd.Channels[name] = nil
+			sd.Access[name] = channels.TimedSet{name: channels.NewVbSimpleSequence(1)}
+			sd.RoleAccess[name] = channels.TimedSet{name: channels.NewVbSimpleSequence(1)}
+			sd.AttachmentsPre4dot0[name] = map[string]any{"digest": "abc"}
+		}
+		rawSyncData, err := base.JSONMarshal(sd)
+		require.NoError(t, err)
+		rawSyncData, err = redactRawSyncData(rawSyncData, salt)
+		require.NoError(t, err)
+		sd = SyncData{}
+		require.NoError(t, base.JSONUnmarshal(rawSyncData, &sd))
+
+		require.ElementsMatch(t, hashedNames, slices.Collect(maps.Keys(sd.Channels)), "channels")
+		require.ElementsMatch(t, hashedNames, slices.Collect(maps.Keys(sd.Access)), "access")
+		require.ElementsMatch(t, hashedNames, slices.Collect(maps.Keys(sd.RoleAccess)), "role access")
+		require.ElementsMatch(t, hashedNames, slices.Collect(maps.Keys(sd.AttachmentsPre4dot0)), "attachments")
+		for _, access := range []UserAccessMap{sd.Access, sd.RoleAccess} {
+			for principal, timedSet := range access {
+				require.Equal(t, []string{principal}, slices.Collect(maps.Keys(timedSet)), "channels for %s", principal)
+			}
+		}
+		gsd := GlobalSyncData{Attachments: AttachmentsMeta{}}
+		for _, name := range names {
+			gsd.Attachments[name] = map[string]any{"digest": "abc"}
+		}
+		rawGlobalSyncData, err := base.JSONMarshal(gsd)
+		require.NoError(t, err)
+		rawGlobalSyncData, err = redactRawGlobalSyncData(rawGlobalSyncData, salt)
+		require.NoError(t, err)
+		gsd = GlobalSyncData{}
+		require.NoError(t, base.JSONUnmarshal(rawGlobalSyncData, &gsd))
+		require.ElementsMatch(t, hashedNames, slices.Collect(maps.Keys(gsd.Attachments)), "global attachments")
 	}
 }

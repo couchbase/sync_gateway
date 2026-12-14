@@ -105,30 +105,31 @@ func (c *DatabaseCollection) GetRawDoc(ctx context.Context, docID string, opts *
 	// stamp all requested xattrKeys and populate with values where appropriate (ensures null values are present)
 	xattrs = make(map[string]json.RawMessage, len(xattrValuesBytes))
 	for _, k := range xattrKeys {
-		if opts.Redact {
-			switch k {
-			case base.SyncXattrName:
-				redactedV, err := RedactRawSyncData(xattrValuesBytes[k], opts.RedactSalt)
-				if err != nil {
-					return nil, nil, fmt.Errorf("couldn't redact sync data: %w", err)
-				}
-				xattrs[k] = redactedV
-			case base.GlobalXattrName:
-				redactedV, err := RedactRawGlobalSyncData(xattrValuesBytes[k], opts.RedactSalt)
-				if err != nil {
-					return nil, nil, fmt.Errorf("couldn't redact global sync data: %w", err)
-				}
-				xattrs[k] = redactedV
-			case userXattrKey:
-				// include the key but not the value so we can see _something_ was present.
-				xattrs[k] = []byte(`"redacted"`)
-			default:
-				// no redaction for this key
-				xattrs[k] = xattrValuesBytes[k]
+		v := xattrValuesBytes[k]
+		// A missing xattr is returned as null and has nothing to redact.
+		if !opts.Redact || len(v) == 0 {
+			xattrs[k] = v
+			continue
+		}
+		switch k {
+		case base.SyncXattrName:
+			redactedV, err := redactRawSyncData(v, opts.RedactSalt)
+			if err != nil {
+				return nil, nil, fmt.Errorf("couldn't redact sync data: %w", err)
 			}
-		} else {
-			// redaction disabled
-			xattrs[k] = xattrValuesBytes[k]
+			xattrs[k] = redactedV
+		case base.GlobalXattrName:
+			redactedV, err := redactRawGlobalSyncData(v, opts.RedactSalt)
+			if err != nil {
+				return nil, nil, fmt.Errorf("couldn't redact global sync data: %w", err)
+			}
+			xattrs[k] = redactedV
+		case userXattrKey:
+			// include the key but not the value so we can see _something_ was present.
+			xattrs[k] = []byte(`"redacted"`)
+		default:
+			// no redaction for this key
+			xattrs[k] = v
 		}
 	}
 

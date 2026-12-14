@@ -13,7 +13,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -179,59 +178,34 @@ func (sd *SyncData) IsDeleted() bool {
 	return sd.hasFlag(channels.Deleted)
 }
 
-// RedactRawGlobalSyncData runs HashRedact on the given global sync data.
-func RedactRawGlobalSyncData(syncData []byte, redactSalt string) ([]byte, error) {
+// redactRawGlobalSyncData redacts UserData inside the given global sync data, by hashing attachment names.
+func redactRawGlobalSyncData(syncData []byte, redactSalt string) ([]byte, error) {
 	if redactSalt == "" {
 		return nil, fmt.Errorf("redact salt must be set")
 	}
 
 	var gsd GlobalSyncData
-	if err := json.Unmarshal(syncData, &gsd); err != nil {
+	if err := base.JSONUnmarshal(syncData, &gsd); err != nil {
 		return nil, fmt.Errorf("couldn't unmarshal sync data: %w", err)
 	}
-
-	if err := gsd.HashRedact(redactSalt); err != nil {
-		return nil, fmt.Errorf("couldn't redact global sync data: %w", err)
-	}
-
-	return json.Marshal(gsd)
+	gsd.Attachments = hashRedactKeys(gsd.Attachments, redactSalt)
+	return base.JSONMarshal(gsd)
 }
 
-// HashRedact does in-place redaction of UserData inside GlobalSyncData, by hashing attachment names.
-func (gsd *GlobalSyncData) HashRedact(salt string) error {
-	for k, v := range gsd.Attachments {
-		gsd.Attachments[base.Sha1HashString(k, salt)] = v
-		delete(gsd.Attachments, k)
-	}
-	return nil
-}
-
-// RedactRawSyncData runs HashRedact on the given sync data.
-func RedactRawSyncData(syncData []byte, redactSalt string) ([]byte, error) {
-	if redactSalt == "" {
+// redactRawSyncData redacts UserData inside the given sync data, by hashing channel names, user access, role access,
+// and attachment names.
+func redactRawSyncData(syncData []byte, salt string) ([]byte, error) {
+	if salt == "" {
 		return nil, fmt.Errorf("redact salt must be set")
 	}
 
 	var sd SyncData
-	if err := json.Unmarshal(syncData, &sd); err != nil {
+	if err := base.JSONUnmarshal(syncData, &sd); err != nil {
 		return nil, fmt.Errorf("couldn't unmarshal sync data: %w", err)
 	}
 
-	if err := sd.HashRedact(redactSalt); err != nil {
-		return nil, fmt.Errorf("couldn't redact sync data: %w", err)
-	}
-
-	return json.Marshal(sd)
-}
-
-// HashRedact does in-place redaction of UserData inside SyncData, by hashing channel names, user access, role access, and attachment names.
-func (sd *SyncData) HashRedact(salt string) error {
-
 	// Redact channel names
-	for k, v := range sd.Channels {
-		sd.Channels[base.Sha1HashString(k, salt)] = v
-		delete(sd.Channels, k)
-	}
+	sd.Channels = hashRedactKeys(sd.Channels, salt)
 	for i, v := range sd.ChannelSet {
 		sd.ChannelSet[i].Name = base.Sha1HashString(v.Name, salt)
 	}
@@ -240,7 +214,7 @@ func (sd *SyncData) HashRedact(salt string) error {
 	}
 
 	// Redact history. This is done as it also includes channel names
-	for k, revInfo := range sd.History {
+	for _, revInfo := range sd.History {
 		if revInfo.Channels != nil {
 			redactedChannels := make(base.Set, len(revInfo.Channels))
 			for existingChanKey := range revInfo.Channels {
@@ -248,36 +222,40 @@ func (sd *SyncData) HashRedact(salt string) error {
 			}
 			revInfo.Channels = redactedChannels
 		}
-		sd.History[k] = revInfo
 	}
 
-	// Redact user access
-	for k, v := range sd.Access {
-		accessTimerSet := map[string]channels.VbSequence{}
-		for channelName, vbStats := range v {
-			accessTimerSet[base.Sha1HashString(channelName, salt)] = vbStats
-		}
-		sd.Access[base.Sha1HashString(k, salt)] = accessTimerSet
-		delete(sd.Access, k)
-	}
-
-	// Redact user role access
-	for k, v := range sd.RoleAccess {
-		accessTimerSet := map[string]channels.VbSequence{}
-		for channelName, vbStats := range v {
-			accessTimerSet[base.Sha1HashString(channelName, salt)] = vbStats
-		}
-		sd.RoleAccess[base.Sha1HashString(k, salt)] = accessTimerSet
-		delete(sd.RoleAccess, k)
-	}
+	sd.Access = hashRedactUserAccess(sd.Access, salt)
+	sd.RoleAccess = hashRedactUserAccess(sd.RoleAccess, salt)
 
 	// Redact attachment names (pre-4.0 attachment location)
-	for k, v := range sd.AttachmentsPre4dot0 {
-		sd.AttachmentsPre4dot0[base.Sha1HashString(k, salt)] = v
+	sd.AttachmentsPre4dot0 = hashRedactKeys(sd.AttachmentsPre4dot0, salt)
 
+	return base.JSONMarshal(sd)
+}
+
+// hashRedactKeys returns a copy of m with each key replaced by its salted hash. A new map is built because adding
+// keys to m while ranging over it can revisit, and hash again, keys that were already hashed.
+func hashRedactKeys[M ~map[string]V, V any](m M, salt string) M {
+	if m == nil {
+		return nil
 	}
+	redacted := make(M, len(m))
+	for k, v := range m {
+		redacted[base.Sha1HashString(k, salt)] = v
+	}
+	return redacted
+}
 
-	return nil
+// hashRedactUserAccess hashes both the principal names and the channel names they were granted.
+func hashRedactUserAccess(access UserAccessMap, salt string) UserAccessMap {
+	if access == nil {
+		return nil
+	}
+	redacted := make(UserAccessMap, len(access))
+	for principal, timedSet := range access {
+		redacted[base.Sha1HashString(principal, salt)] = hashRedactKeys(timedSet, salt)
+	}
+	return redacted
 }
 
 // CompactHistory removes channel history entries from the document, in one of two modes. If seq is non-zero,
