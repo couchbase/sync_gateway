@@ -225,7 +225,7 @@ func GetCouchbaseServerVersion(agent *gocbcore.Agent, clusterSpec CouchbaseClust
 }
 
 // insertBucket creates a bucket into Couchbase Server. This operation is asynchronous, so will continue after this function is called.
-func (c *tbpCluster) insertBucket(name string, quotaMB int, conflictResolution XDCRConflictResolutionStrategy) error {
+func (c *tbpCluster) insertBucket(ctx context.Context, name string, quotaMB int, conflictResolution XDCRConflictResolutionStrategy) error {
 	numReplicas, err := tbpNumReplicas()
 	if err != nil {
 		return err
@@ -249,20 +249,27 @@ func (c *tbpCluster) insertBucket(name string, quotaMB int, conflictResolution X
 	body.Set("numReplicas", strconv.Itoa(numReplicas))
 	body.Set("ramQuotaMB", fmt.Sprintf("%d", quotaMB))
 	body.Set("storageBackend", string(c.storageBackend))
-	output, status, err := c.MgmtRequest(
-		http.MethodPost,
-		"/pools/default/buckets",
-		ContentTypeFormEncoded,
-		strings.NewReader(body.Encode()),
-	)
-	if err != nil {
-		return fmt.Errorf("couldn't create bucket %q: %w", name, err)
-	}
-	if status != http.StatusAccepted {
-		return fmt.Errorf("couldn't create bucket %q: (error code %d) %s", name, status, output)
-	}
-
-	return nil
+	err, _ = RetryLoop(ctx, "insertBucket", func() (bool, error, any) {
+		output, status, err := c.MgmtRequest(
+			http.MethodPost,
+			"/pools/default/buckets",
+			ContentTypeFormEncoded,
+			strings.NewReader(body.Encode()),
+		)
+		if err != nil {
+			return false, fmt.Errorf("couldn't create bucket %q: %w", name, err), nil
+		}
+		// Couchbase Server returns 503 while the cluster is busy, such as during a flush (8.5+), bucket deletion or rebalance.
+		if status == http.StatusServiceUnavailable {
+			InfofCtx(ctx, KeyAll, "Retrying create of bucket %s after error code %d: %s", MD(name), status, output)
+			return true, fmt.Errorf("couldn't create bucket %q: (error code %d) %s", name, status, output), nil
+		}
+		if status != http.StatusAccepted {
+			return false, fmt.Errorf("couldn't create bucket %q: (error code %d) %s", name, status, output), nil
+		}
+		return false, nil, nil
+	}, CreateLinearSleeperFunc(100*time.Second, 500*time.Millisecond))
+	return err
 }
 
 // removeBucket deletes a bucket from Couchbase Server. This operation is asynchronous, so will continue after this function is called.
