@@ -1786,15 +1786,12 @@ func getChangesHandler(t testing.TB, changesFinishedWg, revsFinishedWg *sync.Wai
 
 		if !request.NoReply() {
 
-			// unmarshal into json array
-			changesBatch := [][]any{}
-
-			require.NoError(t, base.JSONUnmarshal(body, &changesBatch))
+			var changes []blipChangesRow
+			require.NoError(t, base.JSONUnmarshal(body, &changes))
 
 			responseVal := [][]any{}
-			for _, change := range changesBatch {
-				revId := change[2].(string)
-				responseVal = append(responseVal, []any{revId})
+			for _, change := range changes {
+				responseVal = append(responseVal, []any{change.Version})
 				revsFinishedWg.Add(1)
 			}
 
