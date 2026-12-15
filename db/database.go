@@ -271,6 +271,11 @@ type OidcTestProviderOptions struct {
 	Enabled bool `json:"enabled,omitempty"` // Whether the oidc_test_provider endpoints should be exposed on the public API
 }
 
+// OidcTestProviderEnabled returns true only when the options explicitly opt in to the OIDC test provider. Safe on a nil receiver.
+func (o *UnsupportedOptions) OidcTestProviderEnabled() bool {
+	return o != nil && o.OidcTestProvider != nil && o.OidcTestProvider.Enabled
+}
+
 type UserViewsOptions struct {
 	Enabled *bool `json:"enabled,omitempty"` // Whether pass-through view query is supported through public API
 }
