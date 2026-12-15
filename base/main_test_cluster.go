@@ -10,7 +10,9 @@ package base
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -144,7 +146,17 @@ func (c *tbpCluster) insertBucket(ctx context.Context, name string, quotaMB int)
 	options := &gocb.CreateBucketOptions{
 		Timeout: 10 * time.Second,
 	}
-	return c.cluster.Buckets().CreateBucket(settings, options)
+	err, _ := RetryLoop(ctx, "insertBucket", func() (bool, error, any) {
+		err := c.cluster.Buckets().CreateBucket(settings, options)
+		// Couchbase Server returns 503 while the cluster is busy, such as during a flush (8.5+), bucket deletion or rebalance.
+		var httpErr *gocb.HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusServiceUnavailable {
+			InfofCtx(ctx, KeyAll, "Retrying create of bucket %s after error code %d: %v", MD(name), httpErr.StatusCode, err)
+			return true, err, nil
+		}
+		return false, err, nil
+	}, CreateSleeperFunc(200, 500))
+	return err
 }
 
 func (c *tbpCluster) removeBucket(name string) error {
