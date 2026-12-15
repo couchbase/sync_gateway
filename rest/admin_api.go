@@ -967,25 +967,48 @@ func (h *handler) handlePutDbConfig() (err error) {
 		return base.HTTPErrorf(http.StatusCreated, "updated")
 	}
 
-	var updatedDbConfig *DatabaseConfig
-	var previousAuditEnabled, updatedAuditEnabled bool
-	var updatedAuditEvents []uint
+	// As a create does, load the config before persisting it, so that a config that cannot load never reaches the bucket.
+	_, loadedDbConfig, err := h.server.BootstrapContext.getRegistryAndDatabase(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbName)
+	if err != nil {
+		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
+	}
+	if loadedDbConfig == nil {
+		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, base.ErrNotFound)
+	}
+	previousAuditEnabled, _ := loadedDbConfig.IsAuditLoggingEnabled()
+	if err := h.mergeDbConfigUpdate(loadedDbConfig, dbConfig, validateOIDC); err != nil {
+		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
+	}
+	if err := h.loadDbConfig(contextNoCancel, bucket, dbName, loadedDbConfig); err != nil {
+		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
+	}
+
+	updatedDbConfig := loadedDbConfig
 	cas, err := h.server.BootstrapContext.UpdateConfig(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbConfig.Name, func(bucketDbConfig *DatabaseConfig) (*DatabaseConfig, error) {
+		if bucketDbConfig.cfgCas == loadedDbConfig.cfgCas {
+			return loadedDbConfig, nil
+		}
+		// Another node updated the config during the load. Merge onto its config and check it without loading it,
+		// so that a retry does not hold a slow load between reading and writing the registry.
 		previousAuditEnabled, _ = bucketDbConfig.IsAuditLoggingEnabled()
 		if err := h.mergeDbConfigUpdate(bucketDbConfig, dbConfig, validateOIDC); err != nil {
 			return nil, err
 		}
-		updatedDbConfig = bucketDbConfig
-		// Load the new dbConfig before we persist the update.
-		if err := h.loadDbConfig(contextNoCancel, bucket, dbName, bucketDbConfig); err != nil {
+		if _, err := dbcOptionsFromConfig(h.ctx(), h.server, &bucketDbConfig.DbConfig, dbName); err != nil {
 			return nil, err
 		}
-		updatedAuditEnabled, updatedAuditEvents = bucketDbConfig.IsAuditLoggingEnabled()
+		updatedDbConfig = bucketDbConfig
 		return bucketDbConfig, nil
 	})
 	if err != nil {
 		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
 	}
+	if updatedDbConfig != loadedDbConfig {
+		if err := h.updateConfigAndReloadDatabase(contextNoCancel, dbName, bucket, cas, updatedDbConfig); err != nil {
+			return err
+		}
+	}
+	updatedAuditEnabled, updatedAuditEvents := updatedDbConfig.IsAuditLoggingEnabled()
 	auditDbAuditEnabled(h.ctx(), dbName, previousAuditEnabled, updatedAuditEnabled, updatedAuditEvents)
 	// store the cas in the loaded config after a successful update
 	h.setEtag(updatedDbConfig.Version)
@@ -1085,9 +1108,15 @@ func (h *handler) loadDbConfig(ctx base.NonCancellableContext, bucket, dbName st
 // rollBackDbConfigUpdate reloads the config in the bucket after a failed update, and returns the update's error.
 func (h *handler) rollBackDbConfigUpdate(ctx base.NonCancellableContext, dbName string, err error) error {
 	base.WarnfCtx(h.ctx(), "Couldn't update config for database - rolling back: %v", err)
+	h.server._databasesLock.Lock()
+	defer h.server._databasesLock.Unlock()
 	// failed to start the new database config - rollback and return the original error for the user
 	// pass forceReload flag down stack to reset the cas to force the reload of the previous config from the bucket
-	if _, fetchErr := h.server.fetchAndLoadDatabase(ctx, dbName, true); fetchErr != nil {
+	found, fetchErr := h.server._fetchAndLoadDatabase(ctx, dbName, true)
+	if !found && (fetchErr == nil || errors.Is(fetchErr, base.ErrNotFound)) {
+		// The config is gone from the bucket, so stop running the database that the update loaded.
+		h.server._removeDatabase(ctx.Ctx, dbName)
+	} else if fetchErr != nil {
 		base.WarnfCtx(h.ctx(), "got error rolling back database %q after failed update: %v", base.UD(dbName), fetchErr)
 	}
 	return err
