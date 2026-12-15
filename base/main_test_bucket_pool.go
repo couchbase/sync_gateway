@@ -651,7 +651,7 @@ func (tbp *TestBucketPool) CreateCollections(ctx context.Context, bucket Bucket,
 // which case cleanup is skipped so the test harness can exit early.
 func (tbp *TestBucketPool) insertAndOpenTestBucket(ctx context.Context, bucketName tbpBucketName, bucketQuotaMB int) (bucket Bucket, err error) {
 	tbp.Logf(ctx, "Creating new test bucket")
-	err = tbp.cluster.insertBucket(string(bucketName), bucketQuotaMB, tbp.xdcrConflictResolutionStrategy)
+	err = tbp.cluster.insertBucket(ctx, string(bucketName), bucketQuotaMB, tbp.xdcrConflictResolutionStrategy)
 	if ctx.Err() != nil {
 		// don't clean up so that test harness exits early if the bucket is being created in the background
 		return nil, ctx.Err()
