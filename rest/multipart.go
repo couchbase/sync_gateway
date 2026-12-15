@@ -38,9 +38,15 @@ const kMinCompressedJSONSize = 300
 
 // ReadJSONFromMIME parses a JSON MIME body, unmarshalling it into "into".
 // Closes the input io.ReadCloser once done.
-func ReadJSONFromMIME(headers http.Header, input io.ReadCloser, into any) error {
-	err := ReadJSONFromMIMERawErr(headers, input, into)
+// sizeLimit, if not nil, limits the size of a gzip body after decompression.
+func ReadJSONFromMIME(headers http.Header, input io.ReadCloser, into any, sizeLimit *requestSizeLimit) error {
+	err := ReadJSONFromMIMERawErr(headers, input, into, sizeLimit)
 	if err != nil {
+		// Keep a 413 from the size limit, rather than reporting the body as bad JSON.
+		var httpErr *base.HTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusRequestEntityTooLarge {
+			return httpErr
+		}
 		err = base.WrapJSONUnknownFieldErr(err)
 		if errors.Cause(err) == base.ErrUnknownField {
 			err = base.HTTPErrorf(http.StatusBadRequest, "JSON Unknown Field: %s", err.Error())
@@ -51,8 +57,8 @@ func ReadJSONFromMIME(headers http.Header, input io.ReadCloser, into any) error 
 	return err
 }
 
-func ReadJSONFromMIMERawErr(headers http.Header, input io.ReadCloser, into any) error {
-	input, err := processContentEncoding(headers, input, "application/json")
+func ReadJSONFromMIMERawErr(headers http.Header, input io.ReadCloser, into any, sizeLimit *requestSizeLimit) error {
+	input, err := processContentEncoding(headers, input, "application/json", sizeLimit)
 	if err != nil {
 		return err
 	}
@@ -67,18 +73,20 @@ func ReadJSONFromMIMERawErr(headers http.Header, input io.ReadCloser, into any) 
 	return err
 }
 
-// processContentEncoding performs the Content-Type validation and Content-Encoding check.
-func processContentEncoding(headers http.Header, input io.ReadCloser, expectedContentTypeMime string) (io.ReadCloser, error) {
+// processContentEncoding performs the Content-Type validation and Content-Encoding check. sizeLimit, if not nil,
+// limits the size of a gzip body after decompression, since a small gzip body can decompress to many times its size.
+func processContentEncoding(headers http.Header, input io.ReadCloser, expectedContentTypeMime string, sizeLimit *requestSizeLimit) (io.ReadCloser, error) {
 	contentType := headers.Get("Content-Type")
 	if contentType != "" && !strings.HasPrefix(contentType, expectedContentTypeMime) {
 		return input, base.HTTPErrorf(http.StatusUnsupportedMediaType, "Invalid content type %s - expected %s", contentType, expectedContentTypeMime)
 	}
 	switch headers.Get("Content-Encoding") {
 	case "gzip":
-		var err error
-		if input, err = gzip.NewReader(input); err != nil {
+		gzipReader, err := gzip.NewReader(input)
+		if err != nil {
 			return input, err
 		}
+		input = newLimitedReadCloser(gzipReader, sizeLimit)
 	case "":
 		break
 	default:
@@ -213,14 +221,16 @@ func WriteRevisionAsPart(ctx context.Context, cblReplicationPullStats *base.CBLR
 	}
 }
 
-func ReadMultipartDocument(reader *multipart.Reader) (db.Body, error) {
+// ReadMultipartDocument reads a multipart document. sizeLimit, if not nil, limits the size of a gzip JSON part after
+// decompression.
+func ReadMultipartDocument(reader *multipart.Reader, sizeLimit *requestSizeLimit) (db.Body, error) {
 	// First read the main JSON document body:
 	mainPart, err := reader.NextPart()
 	if err != nil {
 		return nil, err
 	}
 	var body db.Body
-	err = ReadJSONFromMIME(http.Header(mainPart.Header), mainPart, &body)
+	err = ReadJSONFromMIME(http.Header(mainPart.Header), mainPart, &body, sizeLimit)
 	if err != nil {
 		return nil, err
 	}

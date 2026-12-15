@@ -2322,6 +2322,13 @@ Startup-config:
           description: Max of incoming HTTP connections to accept
           type: integer
           default: 0
+        max_request_size:
+          description: |-
+            The maximum size, in bytes, of an HTTP request body. For a body sent with `Content-Encoding: gzip`, the size after decompression is also limited.
+
+            A request with a larger body fails with status 413. Set to 0 for no limit.
+          type: integer
+          default: 67108864
         metrics_interface:
           description: |-
             Network interface to bind metrics API to.

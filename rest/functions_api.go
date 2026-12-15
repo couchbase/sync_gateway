@@ -63,7 +63,7 @@ func (h *handler) getFunctionArgs(maxSize *int) (string, map[string]any, error) 
 	var err error
 	if h.rq.Method == "POST" {
 		// POST: Args come from the request body in JSON format:
-		input, err := processContentEncoding(h.rq.Header, h.requestBody, "application/json")
+		input, err := processContentEncoding(h.rq.Header, h.requestBody, "application/json", h.requestBody.sizeLimit)
 		if err != nil {
 			return "", nil, err
 		}

@@ -10,7 +10,6 @@ package rest
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -296,11 +295,15 @@ func (h *handler) invoke(method handlerMethod, accessPermissions []Permission, r
 	}
 
 	err := h.validateAndWriteHeaders(method, accessPermissions, responsePermissions)
-	if err != nil {
-		return err
+	if err == nil {
+		err = method(h) // Call the actual handler code
 	}
-
-	return method(h) // Call the actual handler code
+	// The code that read the body may have wrapped or replaced the error from the size limit (for example as a 400 for
+	// bad JSON), so report any failed request whose body went past the limit as 413.
+	if err != nil && h.requestBody.sizeLimitExceeded() {
+		return requestTooLargeError(h.requestBody.sizeLimit.maxSize)
+	}
+	return err
 }
 
 // shouldCheckAdminRBAC returns true if the request needs to check the server for permissions to run
@@ -385,22 +388,17 @@ func (h *handler) validateAndWriteHeaders(method handlerMethod, accessPermission
 		}
 	}
 
-	switch h.rq.Header.Get("Content-Encoding") {
-	case "":
-		h.requestBody = NewReaderCounter(h.rq.Body)
-	case "gzip":
-		// gzip encoding will get approximate bytes read stat
-		var err error
-		h.requestBody = NewReaderCounter(nil)
-		gzipRequestReader, err := gzip.NewReader(h.rq.Body)
-		if err != nil {
-			return err
-		}
-		h.requestBody.reader = gzipRequestReader
-		h.rq.Header.Del("Content-Encoding") // to prevent double decoding later on
-	default:
-		return base.HTTPErrorf(http.StatusUnsupportedMediaType, "Unsupported Content-Encoding; use gzip")
+	// Limit the body before anything reads it, including the session endpoint that reads it before any credentials are
+	// checked, so that no request can make Sync Gateway hold far more memory than the limit.
+	maxRequestSize := h.server.Config.API.maxRequestSize()
+	if maxRequestSize > 0 && h.rq.ContentLength > maxRequestSize {
+		return requestTooLargeError(maxRequestSize)
 	}
+	h.requestBody, err = newLimitedReaderCounter(h.rq.Body, h.rq.Header.Get("Content-Encoding"), maxRequestSize)
+	if err != nil {
+		return err
+	}
+	h.rq.Header.Del("Content-Encoding") // to prevent double decoding later on
 
 	if h.shouldShowProductVersion() {
 		h.setHeader("Server", base.VersionString)
@@ -1382,14 +1380,14 @@ func (h *handler) readJSON() (db.Body, error) {
 
 // Parses a JSON request body into a custom structure.
 func (h *handler) readJSONInto(into any) error {
-	return ReadJSONFromMIME(h.rq.Header, h.requestBody, into)
+	return ReadJSONFromMIME(h.rq.Header, h.requestBody, into, h.requestBody.sizeLimit)
 }
 
 // readSanitizeJSONInto reads and sanitizes a JSON request body and returns DatabaseConfig.
 // Expands environment variables (if any) referenced in the config.
 func (h *handler) readSanitizeJSON(val any) ([]byte, error) {
 	// Performs the Content-Type validation and Content-Encoding check.
-	input, err := processContentEncoding(h.rq.Header, h.requestBody, "application/json")
+	input, err := processContentEncoding(h.rq.Header, h.requestBody, "application/json", h.requestBody.sizeLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -1424,7 +1422,7 @@ func (h *handler) readSanitizeJSON(val any) ([]byte, error) {
 // readJavascript reads a javascript function from a request body.
 func (h *handler) readJavascript() (string, error) {
 	// Performs the Content-Type validation and Content-Encoding check.
-	input, err := processContentEncoding(h.rq.Header, h.requestBody, "application/javascript")
+	input, err := processContentEncoding(h.rq.Header, h.requestBody, "application/javascript", h.requestBody.sizeLimit)
 	if err != nil {
 		return "", err
 	}
@@ -1459,7 +1457,7 @@ func (h *handler) readDocument() (db.Body, error) {
 		return h.readJSON()
 	case "multipart/related":
 		reader := multipart.NewReader(h.requestBody, attrs["boundary"])
-		return ReadMultipartDocument(reader)
+		return ReadMultipartDocument(reader, h.requestBody.sizeLimit)
 	default:
 		return nil, base.HTTPErrorf(http.StatusUnsupportedMediaType, "Invalid content type %s", contentType)
 	}
