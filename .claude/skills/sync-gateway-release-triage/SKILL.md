@@ -19,7 +19,7 @@ Several releases often run at the same time (for example 3.3.9, 4.0.9 and 4.1.3)
 - **No Jira writes without approval.** Show a table with hyperlinks first, and wait for a yes. Interactive answers from the user count as approval for those tickets only.
 - **Labels are American spelling only**: `behavior`, not `behaviour`. The user may type British spelling. Always write the American label.
 - **`labels` in `editJiraIssue` replaces the whole list.** Fetch the current labels first, and send the full list: keep every label you are not changing, replace any old behavior label with the new one, and leave out only the labels the user approved removing. Otherwise you delete labels like `ISGR`, `backport-candidate`, or `goroutine-leak`, or you leave two behavior labels on one ticket.
-- **All CBG tickets have the security level Private.** Do not change it. A ticket is public only through the `publicise-at-ga` label.
+- **All CBG tickets have the security level Private**, which is the project default. Do not change it. A ticket is public only through the `publicise-at-ga` label.
 - **Never switch branches.** Other sessions share this checkout. Read release code with `git log origin/release/x.y.z` and `git show <sha>`. Run `git fetch origin` first. Never use `git fetch --depth`.
 - **Count from the query result, not from memory.** Re-run the JQL and count the rows before you state a number. Follow `nextPageToken` until there are no more pages.
 - **Use the exact filter ID the user gives.** If you work from a filter, read its JQL first.

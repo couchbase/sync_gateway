@@ -143,15 +143,16 @@ type AuthState struct {
 	IdentityTokenFormat identityTokenFormat
 }
 
-var authCodeTokenMap = make(map[string]AuthState)
+var authCodeTokenMap base.SyncMap[string, AuthState]
+
+var errOidcTestProviderDisabled = base.NewHTTPError(http.StatusForbidden, "OIDC test provider is not enabled")
 
 /*
  * Returns the OpenID provider configuration info
  */
 func (h *handler) handleOidcProviderConfiguration() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	issuerUrl := issuerUrl(h)
@@ -192,9 +193,8 @@ type AuthorizeParameters struct {
  * which is part of an internal authentication flow
  */
 func (h *handler) handleOidcTestProviderAuthorize() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	requestParams := h.rq.URL.RawQuery
@@ -255,9 +255,8 @@ type OidcTokenResponse struct {
  * Return tokens for Auth code flow
  */
 func (h *handler) handleOidcTestProviderToken() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	base.InfofCtx(h.ctx(), base.KeyAuth, "handleOidcTestProviderToken() called")
@@ -278,9 +277,8 @@ func (h *handler) handleOidcTestProviderToken() error {
  * Return public certificates for signing keys
  */
 func (h *handler) handleOidcTestProviderCerts() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	base.InfofCtx(h.ctx(), base.KeyAuth, "handleOidcTestProviderCerts() called")
@@ -314,9 +312,8 @@ func (h *handler) handleOidcTestProviderCerts() error {
  * Return an OAuth 2.0 Authorization Response
  */
 func (h *handler) handleOidcTestProviderAuthenticate() error {
-	if h.db.DatabaseContext.Options.UnsupportedOptions != nil && h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider != nil &&
-		!h.db.DatabaseContext.Options.UnsupportedOptions.OidcTestProvider.Enabled {
-		return base.HTTPErrorf(http.StatusForbidden, "OIDC test provider is not enabled")
+	if !h.db.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		return errOidcTestProviderDisabled
 	}
 
 	requestParams := h.getQueryValues()
@@ -346,12 +343,12 @@ func (h *handler) handleOidcTestProviderAuthenticate() error {
 
 	// Generate the return code by base64 encoding the username
 	code := base64.StdEncoding.EncodeToString([]byte(username))
-	authCodeTokenMap[username] = AuthState{
+	authCodeTokenMap.Store(username, AuthState{
 		CallbackURL:         redirectURI,
 		TokenTTL:            tokenDuration,
 		Scopes:              scopeMap,
 		IdentityTokenFormat: identityTokenFormat(idTokenFormat),
-	}
+	})
 
 	locationURL, err := url.Parse(redirectURI)
 	if err != nil {
@@ -484,7 +481,7 @@ func handleAuthCodeRequest(h *handler) error {
 	}
 
 	// Check for subject in map of known authenticated users
-	authState, ok := authCodeTokenMap[string(subject)]
+	authState, ok := authCodeTokenMap.Load(string(subject))
 	if !ok {
 		return base.HTTPErrorf(http.StatusBadRequest, "OIDC Invalid Auth Token: %v", code)
 	}
@@ -497,15 +494,14 @@ func handleRefreshTokenRequest(h *handler) error {
 
 	// extract the subject from the refresh token
 	subject, err := extractSubjectFromRefreshToken(h.ctx(), refreshToken)
-
-	// Check for subject in map of known authenticated users
-	authState, ok := authCodeTokenMap[subject]
-	if !ok {
-		return base.HTTPErrorf(http.StatusBadRequest, "OIDC Invalid Refresh Token: %v", refreshToken)
-	}
-
 	if err != nil {
 		return err
+	}
+
+	// Check for subject in map of known authenticated users
+	authState, ok := authCodeTokenMap.Load(subject)
+	if !ok {
+		return base.HTTPErrorf(http.StatusBadRequest, "OIDC Invalid Refresh Token: %v", refreshToken)
 	}
 	return writeTokenResponse(h, subject, issuerUrl(h), authState, TokenRequestRefresh)
 }

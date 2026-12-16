@@ -485,6 +485,49 @@ func TestOIDCWithBasicAuthDisabled(t *testing.T) {
 	require.NoError(t, response.Body.Close(), "Error closing response body")
 }
 
+func TestOidcTestProviderRequiresOptIn(t *testing.T) {
+	endpoints := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/db/_oidc_testing/.well-known/openid-configuration"},
+		{http.MethodGet, "/db/_oidc_testing/authorize"},
+		{http.MethodPost, "/db/_oidc_testing/token"},
+		{http.MethodGet, "/db/_oidc_testing/certs"},
+		{http.MethodPost, "/db/_oidc_testing/authenticate"},
+	}
+	testCases := []struct {
+		name        string
+		unsupported *db.UnsupportedOptions
+		enabled     bool
+	}{
+		{name: "enabled", unsupported: &db.UnsupportedOptions{OidcTestProvider: &db.OidcTestProviderOptions{Enabled: true}}, enabled: true},
+		{name: "no unsupported block"},
+		{name: "no oidc_test_provider block", unsupported: &db.UnsupportedOptions{}},
+		{name: "explicitly disabled", unsupported: &db.UnsupportedOptions{OidcTestProvider: &db.OidcTestProviderOptions{Enabled: false}}},
+	}
+	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+	defer rt.Close()
+	RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbConfig := rt.NewDbConfig()
+			dbConfig.Unsupported = tc.unsupported
+			RequireStatus(t, rt.ReplaceDbConfig("db", dbConfig), http.StatusCreated)
+			for _, e := range endpoints {
+				resp := rt.SendRequest(e.method, e.path, "")
+				if tc.enabled {
+					assert.NotEqual(t, http.StatusForbidden, resp.Code, "%s %s", e.method, e.path)
+					continue
+				}
+				assert.Equal(t, errOidcTestProviderDisabled.Status, resp.Code, "%s %s", e.method, e.path)
+				assert.Contains(t, resp.Body.String(), errOidcTestProviderDisabled.Message, "%s %s", e.method, e.path)
+			}
+		})
+	}
+}
+
 // parseAuthURL returns the authentication URL extracted from user consent form.
 func parseAuthURL(html string) string {
 	re := regexp.MustCompile(`<form action="(.+)" method`)

@@ -78,12 +78,10 @@ To reopen a ticket, move it to Reopened (or the nearest open status) with `trans
   - Project `CBG`, issue type `Bug`, priority `Major`.
   - Component `SyncGateway`: `components: [{"id": "12242"}]`.
   - Labels `flaky-test` and `unit-test`.
-  - Security level Private: `security: {"id": "11004"}`. CI logs can have internal host names and paths, so the ticket must not be public.
+  - Security level Private (`11004`), which CBG sets by default. The connector cannot set `security`, so do not pass it. CI logs can have internal host names and paths, so the ticket must not be public.
   - No assignee: Jira sets the project default. No fixVersion and no sprint.
 
 Use cloud ID `jira.issues.couchbase.com` for the Atlassian tools.
-
-Before you create, call `getJiraIssueTypeMetaWithFields` with `projectIdOrKey: "CBG"`, the `Bug` issue type ID, and `requiredFieldsOnly: false`. The result is large and goes to a file, so read the field IDs with `jq -r '.fields[] | .fieldId' <file>`. If `security` is not in the list, stop and tell the user. Without `security` on the create screen, the ticket is public until a later edit sets the security level.
 
 ## Confirm before you create
 
@@ -91,7 +89,7 @@ Creating a Jira ticket is outward-facing, and the user wants to read the ticket 
 
 ````
 Summary: Flaky test: <TestName>
-Fields:  Bug, Major, component SyncGateway, labels flaky-test unit-test, security Private, no assignee
+Fields:  Bug, Major, component SyncGateway, labels flaky-test unit-test, security Private (project default), no assignee
 
 Description:
 <the full description, exactly as you will send it>
@@ -101,6 +99,8 @@ Then ask for permission with AskUserQuestion, as a separate question. Create not
 
 ## Create and report
 
-Call `createJiraIssue` with `contentFormat: "markdown"`, and put `components` and `security` in `additional_fields`. If the create rejects `security`, stop and tell the user. Never create the ticket without the security level.
+1. Call `createJiraIssue` with the summary, the issue type, and `priority`, `components`, and `labels` in `additional_fields`. Do not pass a description.
+2. Fetch the new ticket with `fields: ["security"]`. If `security` is not `{"id": "11004"}` (Private), stop. Give the user the key, and tell them that someone must set the security level by hand before the ticket gets the failure output.
+3. Call `editJiraIssue` with the description and `contentFormat: "markdown"`.
 
-Fetch the new ticket with `fields: ["security", "labels", "components"]` and report the values that Jira shows. Give the ticket key and its link `https://jira.issues.couchbase.com/browse/<key>`.
+Then fetch the new ticket with `fields: ["security", "labels", "components"]` and report the values that Jira shows. Give the ticket key and its link `https://jira.issues.couchbase.com/browse/<key>`.
