@@ -32,7 +32,7 @@ A backport is a full copy of the original, so copy every field that has a value,
 - `subtasks`: a backport does not take over the subtasks of the original.
 - Fields that Jira sets: status, resolution, reporter, creator, created, updated, lastViewed, statuscategorychangedate, votes, watches, worklog, comment, attachment, Development, `timetracking`, `aggregate*` fields, and similar read-only fields.
 
-Copy `security` without fail. Many CBG tickets are Private, and a backport without the security level makes private customer details public.
+Do not copy `security`. The connector cannot set it on create or on edit. CBG makes each new ticket Private by default, and [Create each ticket](#create-each-ticket) checks that before the ticket gets any content.
 
 The tool returns the description as Markdown, even if you ask for ADF (the Jira rich-text JSON format). Smart links come back as `<custom data-type="smartlink" data-id="...">URL</custom>`. Replace each of these tags with its bare URL, because Jira turns a bare URL into a link. Keep the rest of the description as it is.
 
@@ -60,14 +60,9 @@ Call `getJiraIssueTypeMetaWithFields` with `projectIdOrKey: "CBG"`, the `issuety
 
 ```bash
 jq -r '.fields[] | select(.fieldId=="fixVersions") | .allowedValues[] | "\(.name)\t\(.released)"' <file>
-jq -r '.fields[] | .fieldId' <file>
 ```
 
-The first command lists the versions that exist. A JQL query does not prove that a version exists, because a query for a missing version returns an empty result and no error. If a requested version is not in the list, do not create the version, because that needs project admin rights. Tell the user in the confirmation and leave that version out, unless the user says to create the ticket without a fixVersion.
-
-The second command lists the fields on the create screen. Split the fields to copy into two groups: fields on the create screen, and the other fields.
-
-If the original has a `security` value and `security` is not on the create screen, stop and tell the user. Do not create a ticket. Without `security` on the create screen, the new ticket is public until a later edit sets the security level. If that edit fails, the ticket stays public.
+This command lists the versions that exist. A JQL query does not prove that a version exists, because a query for a missing version returns an empty result and no error. If a requested version is not in the list, do not create the version, because that needs project admin rights. Tell the user in the confirmation and leave that version out, unless the user says to create the ticket without a fixVersion.
 
 ## Read the link direction
 
@@ -78,27 +73,27 @@ Call `getIssueLinkTypes` and find the "Backport" type. Its `outward` text is "is
 Creating Jira tickets and links is outward-facing. Show the plan and ask for permission with AskUserQuestion before any create call. Show one block per ticket, with each link that the ticket gets:
 
 ```
-[4.1.3 backport] <original summary>   fixVersion 4.1.3   security <level>
+[4.1.3 backport] <original summary>   fixVersion 4.1.3   security Private (project default)
   copied fields: priority, components, labels, <custom field names>
   links: is a backport of CBG-5914, is caused by CBG-1234, relates to MB-56789
 ```
 
-Each link also shows on the other ticket, so name every linked ticket. Also show the description content that the Markdown conversion loses, and the versions that you skip and why.
+Each link also shows on the other ticket, so name every linked ticket. Also show the description content that the Markdown conversion loses, and the versions that you skip and why. Tell the user that each ticket gets its content only after a check that Jira made it Private.
 
 Create nothing until the user approves.
 
 ## Create each ticket
 
-For each version, call `createJiraIssue`:
+For each version, do these steps in order:
 
-- `projectKey`: `CBG`.
-- `issueTypeName`: the type of the original (Bug, Task, Improvement).
-- `summary`: `[<version> backport] <original summary>`. Use lowercase "backport", as in the reference tickets.
-- `description`: the cleaned Markdown description of the original, with `contentFormat: "markdown"`.
-- Do not pass an assignee. Jira sets the project default.
-- `additional_fields`: `fixVersions: [{"name": "<version>"}]`, plus the copied fields that are on the create screen. Pass option and user fields by `id` (for example `{"security": {"id": "11004"}}`), because names can be ambiguous.
-
-Then set the copied fields that are not on the create screen with one `editJiraIssue` call on the new ticket. If the edit rejects a field, report it and continue. Never remove `security` to get past an error from the create or the edit.
+1. Call `createJiraIssue` with no description and no copied fields:
+   - `projectKey`: `CBG`.
+   - `issueTypeName`: the type of the original (Bug, Task, Improvement).
+   - `summary`: `[<version> backport] <original summary>`. Use lowercase "backport", as in the reference tickets. If the original summary names a customer, use `[<version> backport] placeholder` and set the real summary in step 3.
+   - `additional_fields`: `fixVersions: [{"name": "<version>"}]` only. If the create rejects a missing required field, add that field and try again.
+   - Do not pass an assignee. Jira sets the project default.
+2. Fetch the new ticket with `fields: ["security"]`. If `security` is not `{"id": "11004"}` (Private), stop. Give the user the key, and tell them that someone must set the security level by hand before the ticket gets any content. Create no more tickets.
+3. Call `editJiraIssue` once, with the cleaned Markdown description (`contentFormat: "markdown"`), the real summary if step 1 used a placeholder, and all copied fields. Pass option and user fields by `id`, because names can be ambiguous. If the edit rejects a field, remove only that field, edit again, and report the field.
 
 Then link the new ticket to the original with `createIssueLink`:
 

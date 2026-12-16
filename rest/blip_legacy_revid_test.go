@@ -618,16 +618,13 @@ func TestChangesResponseLegacyRev(t *testing.T) {
 		knownRevs := []any{}
 
 		if string(body) != "null" {
-			var changesReqs [][]any
-			err = base.JSONUnmarshal(body, &changesReqs)
-			require.NoError(t, err)
+			var changes []blipChangesRow
+			require.NoError(t, base.JSONUnmarshal(body, &changes))
 
-			knownRevs = make([]any, len(changesReqs))
+			knownRevs = make([]any, len(changes))
 
-			for i, changesReq := range changesReqs {
-				docID := changesReq[1].(string)
-				revID := changesReq[2].(string)
-				log.Printf("change: %s %s", docID, revID)
+			for i, change := range changes {
+				log.Printf("change: %s %s", change.DocID, change.Version)
 
 				// fill known rev with revision 1 of doc1, this will replicate a situation where client has legacy rev of
 				// a document that SGW had a newer version of
@@ -958,16 +955,13 @@ func TestChangesResponseWithHLVInHistory(t *testing.T) {
 		knownRevs := []any{}
 
 		if string(body) != "null" {
-			var changesReqs [][]any
-			err = base.JSONUnmarshal(body, &changesReqs)
-			require.NoError(t, err)
+			var changes []blipChangesRow
+			require.NoError(t, base.JSONUnmarshal(body, &changes))
 
-			knownRevs = make([]any, len(changesReqs))
+			knownRevs = make([]any, len(changes))
 
-			for i, changesReq := range changesReqs {
-				docID := changesReq[1].(string)
-				revID := changesReq[2].(string)
-				log.Printf("change: %s %s", docID, revID)
+			for i, change := range changes {
+				log.Printf("change: %s %s", change.DocID, change.Version)
 
 				// fill known rev with revision 1 of doc1, this will replicate a situation where client has legacy rev of
 				// a document that SGW had a newer version of

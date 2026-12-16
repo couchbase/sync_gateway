@@ -1029,7 +1029,7 @@ func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEditi
 				continue
 			}
 			seenIssuers[oidc.Issuer]++
-			if validateOIDCConfig && oidc.ForceRevalidation {
+			if validateOIDCConfig && oidc.ForceRevalidation && !dbConfig.isOwnOidcTestIssuer(oidc.Issuer) {
 				_, _, err := oidc.DiscoverConfig(ctx)
 				if err != nil {
 					multiError = multiError.Append(fmt.Errorf("failed to validate OIDC configuration for %s: %w", name, err))
@@ -1210,6 +1210,19 @@ func (dbConfig *DbConfig) validateVersion(ctx context.Context, isEnterpriseEditi
 	}
 
 	return multiError.ErrorOrNil()
+}
+
+// isOwnOidcTestIssuer reports whether issuer is this database's own OIDC test provider and the config enables it.
+// Discovery against it is deferred to the first login, because the running database still has the old config.
+func (dbConfig *DbConfig) isOwnOidcTestIssuer(issuer string) bool {
+	if !dbConfig.Unsupported.OidcTestProviderEnabled() {
+		return false
+	}
+	issuerURL, err := url.Parse(issuer)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSuffix(issuerURL.Path, "/") == "/"+dbConfig.Name+"/_oidc_testing"
 }
 
 // maxRunsInFlight resolves cache.channel_cache.max_runs_in_flight: the configured value when set, otherwise
