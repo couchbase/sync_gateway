@@ -980,7 +980,9 @@ type SharedBucketImportStats struct {
 	ImportErrorCount *SgwIntStat `json:"import_error_count"`
 	// The total number of document imports processed, including imports that were cancelled or failed.
 	ImportAttemptCount *SgwIntStat `json:"import_attempt_count"`
-	// The total time taken to process document imports, including imports that were cancelled or failed. Checks made before an import starts, such as rejecting invalid sync metadata, are not included.
+	// The total time taken to process document imports, including imports that were cancelled or failed.
+	ImportAttemptProcessingTime *SgwIntStat `json:"import_attempt_processing_time"`
+	// The total time taken to process a document import.
 	ImportProcessingTime *SgwIntStat `json:"import_processing_time"`
 	// The highest sequence number value imported.
 	ImportHighSeq *SgwIntStat `json:"import_high_seq"`
@@ -2690,6 +2692,10 @@ func (d *DbStats) InitSharedBucketImportStats() error {
 		if err != nil {
 			return err
 		}
+		resUtil.ImportAttemptProcessingTime, err = NewIntStat(SubsystemSharedBucketImport, "import_attempt_processing_time", StatUnitNanoseconds, ImportAttemptProcessingTimeDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.CounterValue, 0)
+		if err != nil {
+			return err
+		}
 		resUtil.ImportProcessingTime, err = NewIntStat(SubsystemSharedBucketImport, "import_processing_time", StatUnitNanoseconds, ImportProcessingTimeDesc, StatAddedVersion3dot0dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.GaugeValue, 0)
 		if err != nil {
 			return err
@@ -2716,6 +2722,7 @@ func (d *DbStats) unregisterSharedBucketImportStats() {
 	prometheus.Unregister(d.SharedBucketImportStats.ImportCancelCAS)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportErrorCount)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportAttemptCount)
+	prometheus.Unregister(d.SharedBucketImportStats.ImportAttemptProcessingTime)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportProcessingTime)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportHighSeq)
 	prometheus.Unregister(d.SharedBucketImportStats.ImportPartitions)
