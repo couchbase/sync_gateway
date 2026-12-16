@@ -799,6 +799,12 @@ func TestRedactRawSyncData(t *testing.T) {
 			Access:              UserAccessMap{},
 			RoleAccess:          UserAccessMap{},
 			AttachmentsPre4dot0: AttachmentsMeta{},
+			History: RevTree{
+				"1-a": {ID: "1-a"},
+				"2-a": {ID: "2-a", Parent: "1-a", Body: []byte(`{"key":"secretbody"}`), Channels: base.SetFromArray(names)},
+				// A previous winning revision has an inline body but no channels.
+				"2-b": {ID: "2-b", Parent: "1-a", Body: []byte(`{"key":"secretbody"}`)},
+			},
 		}
 		for _, name := range names {
 			sd.Channels[name] = nil
@@ -808,8 +814,10 @@ func TestRedactRawSyncData(t *testing.T) {
 		}
 		rawSyncData, err := base.JSONMarshal(sd)
 		require.NoError(t, err)
+		require.Contains(t, string(rawSyncData), "secretbody")
 		rawSyncData, err = redactRawSyncData(rawSyncData, salt)
 		require.NoError(t, err)
+		require.NotContains(t, string(rawSyncData), "secretbody")
 		sd = SyncData{}
 		require.NoError(t, base.JSONUnmarshal(rawSyncData, &sd))
 
@@ -822,6 +830,12 @@ func TestRedactRawSyncData(t *testing.T) {
 				require.Equal(t, []string{principal}, slices.Collect(maps.Keys(timedSet)), "channels for %s", principal)
 			}
 		}
+		require.Equal(t, RevTree{
+			"1-a": {ID: "1-a"},
+			"2-a": {ID: "2-a", Parent: "1-a", Channels: base.SetFromArray(hashedNames)},
+			"2-b": {ID: "2-b", Parent: "1-a"},
+		}, sd.History)
+
 		gsd := GlobalSyncData{Attachments: AttachmentsMeta{}}
 		for _, name := range names {
 			gsd.Attachments[name] = map[string]any{"digest": "abc"}

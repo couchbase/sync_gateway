@@ -193,7 +193,7 @@ func redactRawGlobalSyncData(syncData []byte, redactSalt string) ([]byte, error)
 }
 
 // redactRawSyncData redacts UserData inside the given sync data, by hashing channel names, user access, role access,
-// and attachment names.
+// and attachment names, and removing inline revision bodies.
 func redactRawSyncData(syncData []byte, salt string) ([]byte, error) {
 	if salt == "" {
 		return nil, fmt.Errorf("redact salt must be set")
@@ -213,8 +213,9 @@ func redactRawSyncData(syncData []byte, salt string) ([]byte, error) {
 		sd.ChannelSetHistory[i].Name = base.Sha1HashString(v.Name, salt)
 	}
 
-	// Redact history. This is done as it also includes channel names
+	// Redact history, which includes channel names and the inline bodies of non-winning revisions
 	for _, revInfo := range sd.History {
+		revInfo.Body = nil
 		if revInfo.Channels != nil {
 			redactedChannels := make(base.Set, len(revInfo.Channels))
 			for existingChanKey := range revInfo.Channels {
