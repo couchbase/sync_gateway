@@ -334,6 +334,20 @@ func TestOpenConnectionsUserDisabledOrDeleted(t *testing.T) {
 		disableUser userOperation = iota
 		deleteUser
 	)
+	// changeUser returns once the caching feed has notified the change, so that open connections see it before any later
+	// write.
+	changeUser := func(t *testing.T, username string, operation userOperation) {
+		userWaiter := rt.NewUserWaiter(username)
+		switch operation {
+		case disableUser:
+			rt.DisableUser(username)
+		case deleteUser:
+			rt.DeleteUser(username)
+		default:
+			require.FailNow(t, "unknown user operation", "%d", operation)
+		}
+		db.WaitForUserWaiterChange(t, userWaiter)
+	}
 	testCases := []struct {
 		name      string
 		username  string
@@ -361,14 +375,7 @@ func TestOpenConnectionsUserDisabledOrDeleted(t *testing.T) {
 					btcRunner.StartPull(btc.id)
 					btcRunner.WaitForVersion(btc.id, expectedDoc, expectedVersion)
 
-					switch testCase.operation {
-					case disableUser:
-						rt.DisableUser(testCase.username)
-					case deleteUser:
-						rt.DeleteUser(testCase.username)
-					default:
-						require.FailNow(t, "unknown user operation", "%d", testCase.operation)
-					}
+					changeUser(t, testCase.username, testCase.operation)
 					unexpectedVersion := rt.PutDoc(unexpectedDoc, docBody)
 
 					btcRunner.WaitForPullDisconnected(btc.id)
@@ -390,16 +397,7 @@ func TestOpenConnectionsUserDisabledOrDeleted(t *testing.T) {
 					_, err := btcRunner.PushRev(btc.id, expectedDoc, nil, []byte(docBody))
 					require.NoError(t, err)
 
-					userWaiter := rt.NewUserWaiter(testCase.username)
-					switch testCase.operation {
-					case disableUser:
-						rt.DisableUser(testCase.username)
-					case deleteUser:
-						rt.DeleteUser(testCase.username)
-					default:
-						require.FailNow(t, "unknown user operation", "%d", testCase.operation)
-					}
-					db.WaitForUserWaiterChange(t, userWaiter)
+					changeUser(t, testCase.username, testCase.operation)
 
 					_, err = btcRunner.PushRev(btc.id, unexpectedDoc, nil, []byte(docBody))
 					require.Error(t, err)
@@ -414,20 +412,14 @@ func TestOpenConnectionsUserDisabledOrDeleted(t *testing.T) {
 				rt.CreateUser(testCase.username, []string{"chan"})
 				defer rt.SendAdminRequest(http.MethodDelete, "/{{.db}}/_user/"+testCase.username, "")
 				rt.PutDoc(expectedDoc, docBody)
+				rt.WaitForPendingChanges()
 
 				caughtUpStat := rt.GetDatabase().DbStats.CBLReplicationPull().NumPullReplCaughtUp
 				caughtUpCount := caughtUpStat.Value()
 				feed := rt.StartContinuousChanges("/{{.keyspace}}/_changes?feed=continuous&since=0", testCase.username)
 				base.RequireStatGreaterThan(t, caughtUpStat, caughtUpCount)
 
-				switch testCase.operation {
-				case disableUser:
-					rt.DisableUser(testCase.username)
-				case deleteUser:
-					rt.DeleteUser(testCase.username)
-				default:
-					require.FailNow(t, "unknown user operation", "%d", testCase.operation)
-				}
+				changeUser(t, testCase.username, testCase.operation)
 				rt.PutDoc(unexpectedDoc, docBody)
 
 				changes := ChangesResults{Results: feed.RequireEnded("continuous _changes feed was not closed after the user was %s", testCase.name)}
@@ -452,14 +444,7 @@ func TestOpenConnectionsUserDisabledOrDeleted(t *testing.T) {
 				}()
 				base.RequireStatGreaterThan(t, caughtUpStat, caughtUpCount)
 
-				switch testCase.operation {
-				case disableUser:
-					rt.DisableUser(testCase.username)
-				case deleteUser:
-					rt.DeleteUser(testCase.username)
-				default:
-					require.FailNow(t, "unknown user operation", "%d", testCase.operation)
-				}
+				changeUser(t, testCase.username, testCase.operation)
 				rt.PutDoc(unexpectedDoc, docBody)
 
 				base.RequireChanClosed(t, feedDone, "longpoll _changes feed was not closed after the user was %s", testCase.name)

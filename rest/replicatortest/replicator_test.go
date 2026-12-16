@@ -3072,7 +3072,9 @@ func TestReplicatorRemoteUserDisabled(t *testing.T) {
 			requireReplicatorState(t, ar, db.ReplicationStateRunning)
 			requireDocReplicates(t, direction, activeRT, passiveRT)
 
+			userWaiter := passiveRT.NewUserWaiter("alice")
 			passiveRT.DisableUser("alice")
+			db.WaitForUserWaiterChange(t, userWaiter)
 			source, target := activeRT, passiveRT
 			if direction == db.ActiveReplicatorTypePull {
 				source, target = passiveRT, activeRT
