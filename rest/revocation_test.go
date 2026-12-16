@@ -2183,16 +2183,15 @@ func TestRevocationMessage(t *testing.T) {
 		revocationTester, rt := InitScenario(t, nil)
 		defer rt.Close()
 
+		revocationTester.addRoleChannel("foo", "A")
+		revocationTester.addRole("user", "foo")
+
 		btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{
 			Username:        "user",
 			ClientDeltas:    false,
 			SendRevocations: true,
 		})
 		defer btc.Close()
-
-		// Add channel to role and role to user
-		revocationTester.addRoleChannel("foo", "A")
-		revocationTester.addRole("user", "foo")
 
 		// Skip to seq 4 and then create doc in channel A
 		revocationTester.fillToSeq(4)
@@ -2205,8 +2204,13 @@ func TestRevocationMessage(t *testing.T) {
 		// Wait for doc revision to come over
 		_ = btcRunner.WaitForPullRevMessage(btc.id, "doc", version)
 
+		// The blip connection caches the user, and only reloads it once the caching feed notifies on
+		// the user doc - the change cache catching up is not enough to guarantee that has happened.
+		userWaiter := rt.NewUserWaiter("user")
+
 		// Remove role from user
 		revocationTester.removeRole("user", "foo")
+		db.WaitForUserWaiterChange(t, userWaiter)
 
 		const doc1ID = "doc1"
 		version = rt.PutDoc(doc1ID, `{"channels": "!"}`)
@@ -2291,16 +2295,15 @@ func TestRevocationNoRev(t *testing.T) {
 		revocationTester, rt := InitScenario(t, nil)
 		defer rt.Close()
 
+		revocationTester.addRoleChannel("foo", "A")
+		revocationTester.addRole("user", "foo")
+
 		btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{
 			Username:        "user",
 			ClientDeltas:    false,
 			SendRevocations: true,
 		})
 		defer btc.Close()
-
-		// Add channel to role and role to user
-		revocationTester.addRoleChannel("foo", "A")
-		revocationTester.addRole("user", "foo")
 
 		// Skip to seq 4 and then create doc in channel A
 		revocationTester.fillToSeq(4)
@@ -2315,8 +2318,13 @@ func TestRevocationNoRev(t *testing.T) {
 
 		_ = btcRunner.WaitForVersion(btc.id, docID, version)
 
+		// The blip connection caches the user, and only reloads it once the caching feed notifies on
+		// the user doc - the change cache catching up is not enough to guarantee that has happened.
+		userWaiter := rt.NewUserWaiter("user")
+
 		// Remove role from user
 		revocationTester.removeRole("user", "foo")
+		db.WaitForUserWaiterChange(t, userWaiter)
 
 		_ = rt.UpdateDoc(docID, version, `{"channels": "A", "val": "mutate"}`)
 
@@ -2355,12 +2363,12 @@ func TestRevocationGetSyncDataError(t *testing.T) {
 			t, &RestTesterConfig{
 				LeakyBucketConfig: &base.LeakyBucketConfig{
 					GetWithXattrCallback: func(key string) error {
-						if throw.Load() {
+						if throw.Load() && key == docID {
 							return fmt.Errorf("Leaky Bucket GetWithXattrCallback Error")
 						}
 						return nil
 					}, GetRawCallback: func(key string) error {
-						if throw.Load() {
+						if throw.Load() && key == docID {
 							return fmt.Errorf("Leaky Bucket GetRawCallback Error")
 						}
 						return nil
@@ -2371,16 +2379,15 @@ func TestRevocationGetSyncDataError(t *testing.T) {
 
 		defer rt.Close()
 
+		revocationTester.addRoleChannel("foo", "A")
+		revocationTester.addRole("user", "foo")
+
 		btc := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{
 			Username:        "user",
 			ClientDeltas:    false,
 			SendRevocations: true,
 		})
 		defer btc.Close()
-
-		// Add channel to role and role to user
-		revocationTester.addRoleChannel("foo", "A")
-		revocationTester.addRole("user", "foo")
 
 		// Skip to seq 4 and then create doc in channel A
 		revocationTester.fillToSeq(4)
@@ -2391,19 +2398,24 @@ func TestRevocationGetSyncDataError(t *testing.T) {
 		btcRunner.StartOneshotPull(btc.id)
 
 		firstOneShotSinceSeq := rt.GetDocumentSequence("doc")
-
-		throw.Store(true)
 		_ = btcRunner.WaitForVersion(btc.id, docID, version)
+
+		// store throw bool for doc now first rev has arrived
+		throw.Store(true)
+		// The blip connection caches the user, and only reloads it once the caching feed notifies on
+		// the user doc - the change cache catching up is not enough to guarantee that has happened.
+		userWaiter := rt.NewUserWaiter("user")
 
 		// Remove role from user
 		revocationTester.removeRole("user", "foo")
+		db.WaitForUserWaiterChange(t, userWaiter)
 
 		_ = rt.UpdateDoc(docID, version, `{"channels": "A", "val": "mutate"}`)
+		rt.WaitForPendingChanges()
 
 		waitMarkerVersion := rt.PutDoc(waitMarkerID, `{"channels": "!"}`)
 		rt.WaitForPendingChanges()
 
-		rt.WaitForPendingChanges()
 		lastSeqStr := strconv.FormatUint(firstOneShotSinceSeq, 10)
 		btcRunner.StartPullSince(btc.id, BlipTesterPullOptions{Continuous: false, Since: lastSeqStr})
 
