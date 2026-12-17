@@ -1128,9 +1128,14 @@ func TestDCPDataType(t *testing.T) {
 	dcpClient, err := NewDCPClient(ctx, bucket, dcpOptions)
 	require.NoError(t, err)
 
-	_, startErr := dcpClient.Start()
+	doneChan, startErr := dcpClient.Start()
 	require.NoError(t, startErr)
-	defer func() { assert.NoError(t, dcpClient.Close()) }()
+	// Close does not wait for the feed to stop. Wait for doneChan so the feed's final checkpoint write finishes
+	// before the deferred bucket.Close, or it fails late and logs into a later test's captured output.
+	defer func() {
+		assert.NoError(t, dcpClient.Close())
+		RequireChanClosed(t, doneChan)
+	}()
 
 	select {
 	case <-done:
