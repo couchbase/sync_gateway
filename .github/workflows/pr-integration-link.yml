@@ -14,7 +14,9 @@ permissions:
 
 on:
   pull_request:
-    types: [opened, reopened, edited]
+    # GitHub does not run pull_request workflows while a PR has merge conflicts, so synchronize catches the push
+    # that resolves them for a PR opened with conflicts.
+    types: [opened, reopened, edited, synchronize]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
