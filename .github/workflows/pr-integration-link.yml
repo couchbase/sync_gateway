@@ -21,15 +21,16 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Must match the placeholder in .github/PULL_REQUEST_TEMPLATE.md.
-  PLACEHOLDER: SG_COMMIT=BRANCH_NAME
+  # Must match the placeholder in .github/PULL_REQUEST_TEMPLATE.md. The braces are URL-encoded in a filled-in
+  # branch name, so a filled link never contains the placeholder, even for a branch named like it.
+  PLACEHOLDER: 'SG_COMMIT={BRANCH_NAME}'
 
 jobs:
   fill-branch:
     # Jenkins can only build branches of this repo, so fork PRs keep the placeholder.
     if: |
       github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(github.event.pull_request.body, 'SG_COMMIT=BRANCH_NAME')
+      contains(github.event.pull_request.body, 'SG_COMMIT={BRANCH_NAME}')
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write # edit the PR description
