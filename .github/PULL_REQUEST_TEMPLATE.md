@@ -12,5 +12,5 @@ Describe your PR here...
 - [ ] Link upstream PRs
 - [ ] Update Go module dependencies when merged
 
-## [Integration Tests](https://jenkins.sgwdev.com/job/SyncGatewayIntegration/build?delay=0sec)
-- [ ]  https://jenkins.sgwdev.com/job/SyncGatewayIntegration/0000/
+## [Integration Tests](https://jenkins.sgwdev.com/job/SyncGatewayIntegration-Pipeline/parambuild/?SG_COMMIT={BRANCH_NAME})
+- [ ] https://jenkins.sgwdev.com/job/SyncGatewayIntegration-Pipeline/0000/
