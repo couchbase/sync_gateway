@@ -59,7 +59,7 @@ func registerConfigFlags(config *StartupConfig, fs *flag.FlagSet) map[string]con
 		"api.pretty":                                        {config: &config.API.Pretty, flagValue: fs.Bool("api.pretty", false, "Pretty-print JSON responses")},
 		"api.max_connections":                               {config: &config.API.MaximumConnections, flagValue: fs.Uint("api.max_connections", 0, "Max # of incoming HTTP connections to accept")},
 		"api.compress_responses":                            {config: &config.API.CompressResponses, flagValue: fs.Bool("api.compress_responses", false, "If false, disables compression of HTTP responses")},
-		"api.hide_product_version":                          {config: &config.API.CompressResponses, flagValue: fs.Bool("api.hide_product_version", false, "Whether product versions removed from Server headers and REST API responses")},
+		"api.hide_product_version":                          {config: &config.API.HideProductVersion, flagValue: fs.Bool("api.hide_product_version", false, "Whether product versions removed from Server headers and REST API responses")},
 
 		"api.https.tls_minimum_version": {config: &config.API.HTTPS.TLSMinimumVersion, flagValue: fs.String("api.https.tls_minimum_version", "", "The minimum allowable TLS version for the REST APIs")},
 		"api.https.tls_cert_path":       {config: &config.API.HTTPS.TLSCertPath, flagValue: fs.String("api.https.tls_cert_path", "", "The TLS cert file to use for the REST APIs")},

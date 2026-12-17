@@ -254,3 +254,34 @@ func TestPerCredsFlagsRejectBasicAuthWithHelpfulError(t *testing.T) {
 	assert.Contains(t, err.Error(), "only X.509 cert/key paths are supported")
 	assert.Contains(t, err.Error(), "username/password are not allowed")
 }
+
+func TestHideProductVersionFlag(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	config := NewEmptyStartupConfig()
+	flags := registerConfigFlags(&config, fs)
+
+	require.NoError(t, fs.Parse([]string{"-api.hide_product_version=true"}))
+	require.NoError(t, fillConfigWithFlags(fs, flags))
+
+	assert.Equal(t, new(true), config.API.HideProductVersion)
+	assert.Nil(t, config.API.CompressResponses)
+}
+
+// TestConfigFlagsSetDistinctFields makes sure that no two flags write to the same config field.
+func TestConfigFlagsSetDistinctFields(t *testing.T) {
+	config := NewEmptyStartupConfig()
+	flags := registerConfigFlags(&config, flag.NewFlagSet("test", flag.ContinueOnError))
+
+	flagByField := make(map[uintptr]string, len(flags))
+	for name, f := range flags {
+		if f.config == nil {
+			continue
+		}
+		ptr := reflect.ValueOf(f.config).Pointer()
+		if other, ok := flagByField[ptr]; ok {
+			assert.Failf(t, "flags share a config field", "%q and %q", other, name)
+			continue
+		}
+		flagByField[ptr] = name
+	}
+}
