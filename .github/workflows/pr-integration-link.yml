@@ -1,0 +1,59 @@
+# Copyright 2026-Present Couchbase, Inc.
+#
+# Use of this software is governed by the Business Source License included
+# in the file licenses/BSL-Couchbase.txt.  As of the Change Date specified
+# in that file, in accordance with the Business Source License, use of this
+# software will be governed by the Apache License, Version 2.0, included in
+# the file licenses/APL2.txt.
+
+# A PR template cannot hold the branch name, so the template links to the integration test job with a placeholder
+# for SG_COMMIT, and this workflow fills in the PR's branch. The link then opens the job with the branch preset.
+name: PR Integration Test Link
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    # GitHub does not run pull_request workflows while a PR has merge conflicts, so synchronize catches the push
+    # that resolves them for a PR opened with conflicts.
+    types: [opened, reopened, edited, synchronize]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # Must match the placeholder in .github/PULL_REQUEST_TEMPLATE.md. The braces are URL-encoded in a filled-in
+  # branch name, so a filled link never contains the placeholder, even for a branch named like it.
+  PLACEHOLDER: 'SG_COMMIT={BRANCH_NAME}'
+
+jobs:
+  fill-branch:
+    # Jenkins can only build branches of this repo, so fork PRs keep the placeholder.
+    # The placeholder is repeated here because a job-level if has no env context. Keep it equal to env.PLACEHOLDER.
+    if: |
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.body, 'SG_COMMIT={BRANCH_NAME}')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write # edit the PR description
+    steps:
+      - name: Fill in the branch name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Passed through env, never expanded inline in the script, because a branch name is user input.
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Read the body now rather than from the event payload, so an edit made since the event is kept.
+          body=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.body // ""')
+          # Encode the branch so that a '/' or other reserved character survives as a query value.
+          branch=$(jq -rn --arg b "${HEAD_REF}" '$b | @uri')
+          new_body=${body//"${PLACEHOLDER}"/"SG_COMMIT=${branch}"}
+          if [ "${new_body}" = "${body}" ]; then
+            echo "Placeholder not found, nothing to do"
+            exit 0
+          fi
+          jq -n --arg body "${new_body}" '{body: $body}' |
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --input - --silent
+          echo "Set SG_COMMIT=${branch} in the integration test link"
