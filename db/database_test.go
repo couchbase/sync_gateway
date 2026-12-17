@@ -33,6 +33,7 @@ import (
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
 	"github.com/couchbase/sync_gateway/testing/assert"
+	"github.com/couchbase/sync_gateway/testing/sgtest"
 	"github.com/robertkrimen/otto/underscore"
 )
 
@@ -4872,4 +4873,39 @@ func TestResyncSyncFnRejectionLogging(t *testing.T) {
 	})
 	assert.Contains(t, logs, "Sync fn rejected doc")
 	assert.NotContains(t, logs, "Error calling sync()")
+}
+
+func TestGetRawDocUserXattr(t *testing.T) {
+	const userXattrKey = "userXattr"
+	dbCtx, ctx := SetupTestDBWithOptions(t, DatabaseContextOptions{UserXattrKey: userXattrKey})
+	defer dbCtx.Close(ctx)
+	collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, dbCtx)
+
+	const userXattrValue = `{"channels":["userchannel"]}`
+	withXattrID := sgtest.SafeDocumentName(t, t.Name()+"_with")
+	_, doc, err := collection.Put(ctx, withXattrID, Body{"channels": []string{"achannel"}})
+	require.NoError(t, err)
+	_, err = collection.dataStore.UpdateXattrs(ctx, withXattrID, 0, doc.Cas, map[string][]byte{userXattrKey: []byte(userXattrValue)}, nil)
+	require.NoError(t, err)
+
+	withoutXattrID := sgtest.SafeDocumentName(t, t.Name()+"_without")
+	_, _, err = collection.Put(ctx, withoutXattrID, Body{"channels": []string{"achannel"}})
+	require.NoError(t, err)
+
+	_, xattrs, err := collection.GetRawDoc(ctx, withXattrID, &GetRawDocOpts{})
+	require.NoError(t, err)
+	require.JSONEq(t, userXattrValue, string(xattrs[userXattrKey]))
+
+	_, xattrs, err = collection.GetRawDoc(ctx, withXattrID, &GetRawDocOpts{Redact: true})
+	require.NoError(t, err)
+	require.Equal(t, `"redacted"`, string(xattrs[userXattrKey]))
+	require.NotContains(t, string(xattrs[base.SyncXattrName]), "achannel")
+
+	_, xattrs, err = collection.GetRawDoc(ctx, withoutXattrID, &GetRawDocOpts{Redact: true})
+	require.NoError(t, err)
+	require.NotContains(t, string(xattrs[base.SyncXattrName]), "achannel")
+	rawXattrs, err := base.JSONMarshal(xattrs)
+	require.NoError(t, err)
+	require.Contains(t, string(rawXattrs), `"`+userXattrKey+`":null`)
+	require.Contains(t, string(rawXattrs), `"`+base.GlobalXattrName+`":null`)
 }

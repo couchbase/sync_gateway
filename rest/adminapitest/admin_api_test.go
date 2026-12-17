@@ -1949,6 +1949,20 @@ func TestRawRedaction(t *testing.T) {
 	rest.RequireStatus(t, res, http.StatusBadRequest)
 }
 
+// TestRawRedactionWithoutAttachments makes sure a document without a _globalSync xattr can still be redacted.
+func TestRawRedactionWithoutAttachments(t *testing.T) {
+	rt := rest.NewRestTester(t, &rest.RestTesterConfig{SyncFn: channels.DocChannelsSyncFunction})
+	defer rt.Close()
+
+	rt.PutDoc("testdoc", `{"foo":"bar", "channels": ["achannel"]}`)
+
+	res := rt.SendAdminRequest(http.MethodGet, "/{{.keyspace}}/_raw/testdoc?redact=true&include_doc=false", ``)
+	rest.RequireStatus(t, res, http.StatusOK)
+	rawResponseStr := res.Body.String()
+	require.Contains(t, rawResponseStr, `"`+base.GlobalXattrName+`":null`)
+	require.NotContains(t, rawResponseStr, "achannel")
+}
+
 func TestRawTombstone(t *testing.T) {
 	rt := rest.NewRestTester(t, nil)
 	defer rt.Close()
