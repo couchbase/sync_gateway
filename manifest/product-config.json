@@ -1099,7 +1099,7 @@
             "go_version": "1.27.5",
             "interval": 30,
             "production": true,
-            "release": "4.2.0",
+            "release": "4.5.0",
             "release_name": "Couchbase Sync Gateway",
             "start_build": 1,
             "trigger_blackduck": true

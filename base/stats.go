@@ -97,7 +97,7 @@ const (
 	StatAddedVersion3dot3dot0     = "3.3.0"
 	StatAddedVersion4dot0dot0     = "4.0.0"
 	StatAddedVersion4dot1dot0     = "4.1.0"
-	StatAddedVersion4dot2dot0     = "4.2.0"
+	StatAddedVersion4dot5dot0     = "4.5.0"
 
 	StatDeprecatedVersionNotDeprecated = ""
 	StatDeprecatedVersion3dot2dot0     = "3.2.0"
@@ -1574,35 +1574,35 @@ func (d *DbStats) initCacheStats() error {
 	if err != nil {
 		return err
 	}
-	resUtil.ChannelCachePrunedOnInsert, err = NewIntStat(SubsystemCacheKey, "chan_cache_pruned_on_insert", StatUnitNoUnits, ChanCachePrunedOnInsertDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
+	resUtil.ChannelCachePrunedOnInsert, err = NewIntStat(SubsystemCacheKey, "chan_cache_pruned_on_insert", StatUnitNoUnits, ChanCachePrunedOnInsertDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
 	if err != nil {
 		return err
 	}
-	resUtil.DispatchRunsInFlight, err = NewIntStat(SubsystemCacheKey, "dispatch_runs_in_flight", StatUnitNoUnits, DispatchRunsInFlightDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	resUtil.DispatchRunsInFlight, err = NewIntStat(SubsystemCacheKey, "dispatch_runs_in_flight", StatUnitNoUnits, DispatchRunsInFlightDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
 	if err != nil {
 		return err
 	}
-	resUtil.DispatchQueueDepth, err = NewIntStat(SubsystemCacheKey, "dispatch_queue_depth", StatUnitNoUnits, DispatchQueueDepthDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	resUtil.DispatchQueueDepth, err = NewIntStat(SubsystemCacheKey, "dispatch_queue_depth", StatUnitNoUnits, DispatchQueueDepthDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
 	if err != nil {
 		return err
 	}
-	resUtil.DispatchWatermarkLag, err = NewIntStat(SubsystemCacheKey, "dispatch_watermark_lag", StatUnitNoUnits, DispatchWatermarkLagDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	resUtil.DispatchWatermarkLag, err = NewIntStat(SubsystemCacheKey, "dispatch_watermark_lag", StatUnitNoUnits, DispatchWatermarkLagDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
 	if err != nil {
 		return err
 	}
-	resUtil.DispatchHeadAge, err = NewIntStat(SubsystemCacheKey, "dispatch_head_age", StatUnitNanoseconds, DispatchHeadAgeDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	resUtil.DispatchHeadAge, err = NewIntStat(SubsystemCacheKey, "dispatch_head_age", StatUnitNanoseconds, DispatchHeadAgeDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
 	if err != nil {
 		return err
 	}
-	resUtil.DispatchWorkersBusy, err = NewIntStat(SubsystemCacheKey, "dispatch_workers_busy", StatUnitNoUnits, DispatchWorkersBusyDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
+	resUtil.DispatchWorkersBusy, err = NewIntStat(SubsystemCacheKey, "dispatch_workers_busy", StatUnitNoUnits, DispatchWorkersBusyDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.GaugeValue, 0)
 	if err != nil {
 		return err
 	}
-	resUtil.DispatchAdmissionWaits, err = NewIntStat(SubsystemCacheKey, "dispatch_admission_waits", StatUnitNoUnits, DispatchAdmissionWaitsDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
+	resUtil.DispatchAdmissionWaits, err = NewIntStat(SubsystemCacheKey, "dispatch_admission_waits", StatUnitNoUnits, DispatchAdmissionWaitsDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
 	if err != nil {
 		return err
 	}
-	resUtil.DispatchAdmissionWaitTime, err = NewIntStat(SubsystemCacheKey, "dispatch_admission_wait_time", StatUnitNanoseconds, DispatchAdmissionWaitTimeDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
+	resUtil.DispatchAdmissionWaitTime, err = NewIntStat(SubsystemCacheKey, "dispatch_admission_wait_time", StatUnitNanoseconds, DispatchAdmissionWaitTimeDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
 	if err != nil {
 		return err
 	}
@@ -2026,7 +2026,7 @@ func (d *DbStats) initDatabaseStats() error {
 	if err != nil {
 		return err
 	}
-	resUtil.InvalidRevTreeCount, err = NewIntStat(SubsystemDatabaseKey, "invalid_rev_tree_count", StatUnitNoUnits, InvalidRevTreeCountDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
+	resUtil.InvalidRevTreeCount, err = NewIntStat(SubsystemDatabaseKey, "invalid_rev_tree_count", StatUnitNoUnits, InvalidRevTreeCountDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityInternal, labelKeys, labelVals, prometheus.CounterValue, 0)
 	if err != nil {
 		return err
 	}
@@ -2688,11 +2688,11 @@ func (d *DbStats) InitSharedBucketImportStats() error {
 		if err != nil {
 			return err
 		}
-		resUtil.ImportAttemptCount, err = NewIntStat(SubsystemSharedBucketImport, "import_attempt_count", StatUnitNoUnits, ImportAttemptCountDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.CounterValue, 0)
+		resUtil.ImportAttemptCount, err = NewIntStat(SubsystemSharedBucketImport, "import_attempt_count", StatUnitNoUnits, ImportAttemptCountDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.CounterValue, 0)
 		if err != nil {
 			return err
 		}
-		resUtil.ImportAttemptProcessingTime, err = NewIntStat(SubsystemSharedBucketImport, "import_attempt_processing_time", StatUnitNanoseconds, ImportAttemptProcessingTimeDesc, StatAddedVersion4dot2dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.CounterValue, 0)
+		resUtil.ImportAttemptProcessingTime, err = NewIntStat(SubsystemSharedBucketImport, "import_attempt_processing_time", StatUnitNanoseconds, ImportAttemptProcessingTimeDesc, StatAddedVersion4dot5dot0, StatDeprecatedVersionNotDeprecated, StatStabilityCommitted, labelKeys, labelVals, prometheus.CounterValue, 0)
 		if err != nil {
 			return err
 		}

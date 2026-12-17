@@ -2228,7 +2228,7 @@ func TestBlipSDKDocWithDeletedProperty(t *testing.T) {
 	})
 }
 
-// TestBlipDeletedRevBody sends deleted revs with a body, as a Sync Gateway older than 4.2 does for a stored tombstone
+// TestBlipDeletedRevBody sends deleted revs with a body, as a Sync Gateway older than 4.5 does for a stored tombstone
 // body. A deleted rev has no body, so the body is ignored, except for a removal body, whose _removed property must
 // still be rejected.
 func TestBlipDeletedRevBody(t *testing.T) {
