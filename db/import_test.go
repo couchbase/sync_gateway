@@ -1384,6 +1384,11 @@ func TestImportCancelOnDocWithCorruptSequenceOverImportFeed(t *testing.T) {
 	base.RequireWaitForStat(t, func() int64 {
 		return db.DbStats.SharedBucketImport().ImportCount.Value()
 	}, 1)
+	// the attempt time is added before the attempt count, so once the count is 1 the first import's time is included
+	base.RequireWaitForStat(t, func() int64 {
+		return db.DbStats.SharedBucketImport().ImportAttemptCount.Value()
+	}, 1)
+	timeBefore := db.DbStats.SharedBucketImport().ImportAttemptProcessingTime.Value()
 
 	_, xattrs, cas, err := collection.dataStore.GetWithXattrs(ctx, key, []string{base.SyncXattrName})
 	require.NoError(t, err)
@@ -1405,6 +1410,11 @@ func TestImportCancelOnDocWithCorruptSequenceOverImportFeed(t *testing.T) {
 	base.RequireWaitForStat(t, func() int64 {
 		return db.DbStats.Database().CorruptSequenceCount.Value()
 	}, 1)
+
+	base.RequireWaitForStat(t, func() int64 {
+		return db.DbStats.SharedBucketImport().ImportAttemptCount.Value()
+	}, 2)
+	base.AssertTimestampGreaterThan(t, db.DbStats.SharedBucketImport().ImportAttemptProcessingTime.Value(), timeBefore)
 }
 
 func TestImportCancelOnDocWithCorruptSequenceOndemand(t *testing.T) {
@@ -1434,6 +1444,9 @@ func TestImportCancelOnDocWithCorruptSequenceOndemand(t *testing.T) {
 	_, err = collection.dataStore.UpdateXattrs(ctx, key, 0, cas, map[string][]byte{base.SyncXattrName: base.MustJSONMarshal(t, newSyncData)}, DefaultMutateInOpts())
 	require.NoError(t, err)
 
+	// record the time before import is triggered
+	timeBefore := db.DbStats.SharedBucketImport().ImportAttemptProcessingTime.Value()
+
 	// sdk update
 	require.NoError(t, collection.dataStore.SetRaw(ctx, key, 0, nil, []byte(`{"foo":"baz"}`)))
 
@@ -1443,6 +1456,9 @@ func TestImportCancelOnDocWithCorruptSequenceOndemand(t *testing.T) {
 	var httpErr *base.HTTPError
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusNotFound, httpErr.Status)
+
+	// verify that the import processing took some time regardless of its result
+	base.AssertTimestampGreaterThan(t, db.DbStats.SharedBucketImport().ImportAttemptProcessingTime.Value(), timeBefore)
 
 	// verify that the document was not imported
 	base.RequireWaitForStat(t, func() int64 {
@@ -1534,12 +1550,14 @@ func TestGetDocSyncDataOnImportCancelled(t *testing.T) {
 
 	// UpdateCallback now acts only during the import write, not Put.
 	importTriggered = true
+	timeBefore := db.DbStats.SharedBucketImport().ImportAttemptProcessingTime.Value()
 
 	// Ensure GetDocSyncData will handle a nil doc returned from an on-demand import event when ErrImportCancelled is returned.
 	_, err = collection.GetDocSyncData(ctx, docID)
 	require.Error(t, err, "expected an error when import is cancelled mid-flight, not a panic")
 	base.RequireDocNotFoundError(t, err)
 	require.True(t, resurrectOnce.Load())
+	base.AssertTimestampGreaterThan(t, db.DbStats.SharedBucketImport().ImportAttemptProcessingTime.Value(), timeBefore)
 }
 
 // getBucketDocument reads the current version of a document and turns it into a sgbucket.BucketDocument. This is
@@ -2463,4 +2481,181 @@ func TestOnDemandImportOfSupersededUserXattrWrite(t *testing.T) {
 	importedDoc, err := collection.ImportDocRaw(ctx, docID, value, xattrs, importDocOptions{mode: ImportOnDemand}, cas)
 	require.NoError(t, err)
 	require.Equal(t, rev, importedDoc.GetRevTreeID(), "only the user xattr changed, so the import must not create a revision")
+}
+
+// TestImportAttemptProcessingTimeIncludesFailedImports checks that the import attempt stats count the work done by every
+// import, including imports that end without writing the document, while import_processing_time only counts imports
+// that write the document.
+func TestImportAttemptProcessingTimeIncludesFailedImports(t *testing.T) {
+	type importTrigger string
+
+	const (
+		// importTriggerFeed processes a feed event for the document, as the import feed does. Goes through ImportDocRaw.
+		importTriggerFeed importTrigger = "feed"
+		// importTriggerRead reads the document through Sync Gateway, which imports it on demand. Goes through ImportDocRaw.
+		importTriggerRead importTrigger = "on-demand read"
+		// importTriggerWrite writes the document through Sync Gateway, which imports the external write on demand before
+		// writing on top of it. Goes through ImportDoc.
+		importTriggerWrite importTrigger = "on-demand write"
+	)
+
+	testCases := []struct {
+		name         string
+		syncFn       string
+		importFilter string
+		casFailure   bool // the document is written mid-import, so the import's write fails on cas
+		triggers     []importTrigger
+		expectImport bool // whether ImportCount should go up
+		outcomeStat  func(stats *base.SharedBucketImportStats) *base.SgwIntStat
+		externalBody string // body of the external write that is imported, defaults to {"channels": "A"}
+		// writeStatus is the HTTP status an on-demand write returns, or 0 if the write succeeds. The write has no _rev, so
+		// it conflicts once the import has given the document a revision, and only succeeds when the import is skipped.
+		writeStatus int
+	}{
+		{
+			name:         "success",
+			triggers:     []importTrigger{importTriggerFeed, importTriggerRead, importTriggerWrite},
+			expectImport: true,
+			writeStatus:  http.StatusConflict,
+		},
+		{
+			name:        "sync function rejection",
+			syncFn:      `function(doc, oldDoc) { if (!doc.type) { throw({forbidden: "Missing required property"}); } channel(doc.channels); }`,
+			triggers:    []importTrigger{importTriggerFeed, importTriggerRead, importTriggerWrite},
+			outcomeStat: func(s *base.SharedBucketImportStats) *base.SgwIntStat { return s.ImportErrorCount },
+			writeStatus: http.StatusForbidden,
+		},
+		{
+			// an on-demand write treats a document the filter rejects as new, so the write goes ahead
+			name:         "import filter rejection",
+			importFilter: `function(doc){ return false }`,
+			triggers:     []importTrigger{importTriggerFeed, importTriggerRead, importTriggerWrite},
+		},
+		{
+			// a feed import gives up on a cas failure, since the newer write will come through the feed and be imported
+			name:        "cas failure",
+			casFailure:  true,
+			triggers:    []importTrigger{importTriggerFeed},
+			outcomeStat: func(s *base.SharedBucketImportStats) *base.SgwIntStat { return s.ImportCancelCAS },
+		},
+		{
+			// an on-demand import retries on a cas failure and imports the newer write
+			name:         "cas failure",
+			casFailure:   true,
+			triggers:     []importTrigger{importTriggerRead, importTriggerWrite},
+			expectImport: true,
+			writeStatus:  http.StatusConflict,
+		},
+		{
+			// the body is valid JSON but not an object, so it can't be unmarshalled into a document body
+			name:         "non-object body",
+			externalBody: `["not", "an", "object"]`,
+			// an on-demand read or write fails to read the document before it starts an import, so only a feed import
+			// gets this far
+			triggers:    []importTrigger{importTriggerFeed},
+			outcomeStat: func(s *base.SharedBucketImportStats) *base.SgwIntStat { return s.ImportErrorCount },
+		},
+	}
+	for _, tc := range testCases {
+		for _, trigger := range tc.triggers {
+			t.Run(tc.name+"/"+string(trigger), func(t *testing.T) {
+				base.SetUpTestLogging(t, base.LevelDebug, base.KeyCRUD, base.KeyImport)
+
+				// a leaky bucket lets the cas failure case write mid-import
+				db, ctx := SetupTestLeakyDBWithCacheOptions(t, DefaultCacheOptions(), base.LeakyBucketConfig{})
+				defer db.Close(ctx)
+				collection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
+				if tc.syncFn != "" {
+					_, err := collection.UpdateSyncFun(ctx, tc.syncFn)
+					require.NoError(t, err)
+				}
+				if tc.importFilter != "" {
+					collection.importFilterFunction = NewImportFilterFunction(ctx, tc.importFilter, 0)
+				}
+
+				docID := sgtest.SafeDocumentName(t, t.Name())
+				_, doc, err := collection.Put(ctx, docID, Body{"type": "mobile", "channels": "A"})
+				require.NoError(t, err)
+				externalBody := tc.externalBody
+				if externalBody == "" {
+					externalBody = `{"channels": "A"}`
+				}
+				_, err = collection.dataStore.WriteCas(ctx, docID, 0, doc.Cas, []byte(externalBody), 0)
+				require.NoError(t, err)
+
+				var event sgbucket.FeedEvent
+				if trigger == importTriggerFeed {
+					event = feedEventForDoc(t, collection, docID)
+				}
+
+				// set only now, so the setup Put above doesn't trigger it
+				var casFailed atomic.Bool
+				if tc.casFailure {
+					leakyDataStore, ok := base.AsLeakyDataStore(collection.dataStore)
+					require.True(t, ok)
+
+					// runs after the import callback and before the import is written, so the write fails on cas
+					leakyDataStore.SetUpdateCallback(func(key string) {
+						if key != docID || casFailed.Swap(true) {
+							return
+						}
+						require.NoError(t, collection.dataStore.Set(ctx, key, 0, nil, []byte(`{"type": "mobile", "channels": "B"}`)))
+					})
+				}
+
+				importStats := db.DbStats.SharedBucketImport()
+				attemptTimeBefore := importStats.ImportAttemptProcessingTime.Value()
+				attemptsBefore := importStats.ImportAttemptCount.Value()
+				successTimeBefore := importStats.ImportProcessingTime.Value()
+				countBefore := importStats.ImportCount.Value()
+				casCancelBefore := importStats.ImportCancelCAS.Value()
+				var outcomeBefore int64
+				if tc.outcomeStat != nil {
+					outcomeBefore = tc.outcomeStat(importStats).Value()
+				}
+
+				switch trigger {
+				case importTriggerFeed:
+					NewImportListener(ctx, "", db.DatabaseContext).ImportFeedEvent(ctx, collection, event)
+				case importTriggerRead:
+					_, err := collection.GetDocument(ctx, docID, DocUnmarshalAll)
+					if tc.expectImport {
+						require.NoError(t, err)
+					} else {
+						status, _ := base.ErrorAsHTTPStatus(err)
+						require.Equal(t, http.StatusNotFound, status)
+					}
+				case importTriggerWrite:
+					_, _, err := collection.Put(ctx, docID, Body{"type": "mobile", "channels": "C"})
+					if tc.writeStatus == 0 {
+						require.NoError(t, err)
+					} else {
+						status, _ := base.ErrorAsHTTPStatus(err)
+						require.Equal(t, tc.writeStatus, status)
+					}
+				}
+
+				base.AssertTimestampGreaterThan(t, importStats.ImportAttemptProcessingTime.Value(), attemptTimeBefore)
+				assert.Equal(t, attemptsBefore+1, importStats.ImportAttemptCount.Value())
+				expectedCount := countBefore
+				if tc.expectImport {
+					expectedCount++
+					base.AssertTimestampGreaterThan(t, importStats.ImportProcessingTime.Value(), successTimeBefore)
+				} else {
+					// import_processing_time only counts imports that write the document
+					assert.Equal(t, successTimeBefore, importStats.ImportProcessingTime.Value())
+				}
+				assert.Equal(t, expectedCount, importStats.ImportCount.Value())
+				if tc.outcomeStat != nil {
+					assert.Equal(t, outcomeBefore+1, tc.outcomeStat(importStats).Value())
+				}
+				if tc.expectImport {
+					assert.Equal(t, casCancelBefore, importStats.ImportCancelCAS.Value())
+				}
+				if tc.casFailure {
+					require.True(t, casFailed.Load(), "the document was never written mid-import")
+				}
+			})
+		}
+	}
 }
