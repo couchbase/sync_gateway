@@ -273,7 +273,9 @@ func BuildDeferredIndexesWithRecreate(ctx context.Context, s N1QLStore, indexSet
 		if !IsIndexNotFoundError(err) {
 			return err != nil, err, nil
 		}
-		if recreate == nil || state.Attempt < buildIndexNotFoundRecreateAfter {
+		// A missing keyspace also reads "not found", but creating its indexes again can't succeed and each recreate
+		// runs the full CREATE INDEX retry loop, so only the build is retried.
+		if recreate == nil || state.Attempt < buildIndexNotFoundRecreateAfter || isKeyspaceNotFoundError(err) {
 			DebugfCtx(ctx, KeyQuery, "Index not found error when building indexes - will retry: %v", err)
 			return true, err, nil
 		}
@@ -449,6 +451,16 @@ func IsIndexNotFoundError(err error) bool {
 		return false
 	}
 	return strings.Contains(err.Error(), "not found")
+}
+
+// isKeyspaceNotFoundError returns true for a query error about a keyspace that does not exist, of the form:
+//
+//	Keyspace not found in CB datastore: default:bucket.scope.collection
+func isKeyspaceNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "Keyspace not found")
 }
 
 // 'IsIndexerRetry' type errors are of the form:
