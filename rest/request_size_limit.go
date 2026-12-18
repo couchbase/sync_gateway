@@ -161,7 +161,8 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 		return 0, l.limit.tooLargeError()
 	}
 	// Ask for one byte more than is left, so that a body of exactly maxSize bytes ends with the reader's own EOF.
-	if int64(len(p)) > l.remaining+1 {
+	// Written as len(p)-1 so that a maxSize of math.MaxInt64 doesn't overflow.
+	if int64(len(p))-1 > l.remaining {
 		p = p[:l.remaining+1]
 	}
 	n, err := l.reader.Read(p)

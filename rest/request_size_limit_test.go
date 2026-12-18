@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -252,6 +253,11 @@ func TestLimitedReadCloser(t *testing.T) {
 	status, _ := base.ErrorAsHTTPStatus(err)
 	require.Equal(t, http.StatusRequestEntityTooLarge, status)
 	assert.Len(t, data, maxSize)
+
+	// The largest limit the config accepts reads the whole body.
+	data, err = io.ReadAll(newLimitedReadCloser(io.NopCloser(strings.NewReader(`{"a":1}`)), &requestSizeLimit{maxSize: math.MaxInt64}))
+	require.NoError(t, err)
+	assert.Equal(t, `{"a":1}`, string(data))
 
 	// A limit of 0 or less, or no limit, leaves the reader as it is.
 	reader := io.NopCloser(bytes.NewReader(nil))
