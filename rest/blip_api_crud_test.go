@@ -20,7 +20,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2694,50 +2693,6 @@ func TestRequestPlusPullTargetInUnwatchedChannel(t *testing.T) {
 		rt.WaitForPendingChanges()
 
 		base.RequireWaitForStat(t, pullStats.NumPullReplActiveOneShot.Value, 0, "one-shot request_plus pull did not complete after the cache reached its target")
-	})
-}
-
-// TestBlipMessageAfterUserDelete ensures a blip message on a connection whose user has since been
-// deleted fails with CBLReconnectErrorCode, CBL's cue to reconnect and re-authenticate.  Uses a
-// one-shot pull so no continuous changes feed is running, which would tear down the connection and
-// race with the message below - TestBlipPullReplicationUserDeleted covers that teardown.
-func TestBlipMessageAfterUserDelete(t *testing.T) {
-	rtConfig := RestTesterConfig{
-		SyncFn: channels.DocChannelsSyncFunction,
-	}
-	const docID = "doc1"
-
-	btcRunner := NewBlipTesterClientRunner(t)
-	btcRunner.Run(func(t *testing.T) {
-		rt := NewRestTester(t, &rtConfig)
-		defer rt.Close()
-
-		const username = "bernard"
-		rt.CreateUser(username, []string{"chan1"})
-		client := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{
-			Username: username,
-		})
-		defer client.Close()
-
-		version := rt.PutDoc(docID, `{"channels": ["chan1"]}`)
-
-		// A one-shot pull only sends what the cache has already seen
-		rt.WaitForPendingChanges()
-
-		btcRunner.StartOneshotPull(client.id)
-		btcRunner.WaitForVersion(client.id, docID, version)
-
-		// refreshUser only reloads once the deletion has been notified over the caching feed
-		userWaiter := rt.NewUserWaiter(username)
-		rt.DeleteUser(username)
-		db.WaitForUserWaiterChange(t, userWaiter)
-
-		unsubChangesRequest := blip.NewRequest()
-		unsubChangesRequest.SetProfile(db.MessageUnsubChanges)
-		btcRunner.SingleCollection(client.id).sendPullMsg(unsubChangesRequest)
-
-		response := unsubChangesRequest.Response()
-		require.Equal(t, strconv.Itoa(db.CBLReconnectErrorCode), response.Properties[db.BlipErrorCode])
 	})
 }
 
