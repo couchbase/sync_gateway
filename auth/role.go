@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,28 @@ func (timedSet TimedSetHistory) PruneHistoryByKey(keys []string) []string {
 		}
 	}
 	return removedKeys
+}
+
+// PruneHistoryBySequence removes the grant periods that ended at or before seq, and removes a grant that has no periods
+// left. Returns the names of the grants that lost a period.
+func (timedSet TimedSetHistory) PruneHistoryBySequence(seq uint64) []string {
+	prunedKeys := make([]string, 0)
+	for key, grantHistory := range timedSet {
+		numEntries := len(grantHistory.Entries)
+		grantHistory.Entries = slices.DeleteFunc(grantHistory.Entries, func(entry GrantHistorySequencePair) bool {
+			return entry.EndSeq <= seq
+		})
+		if len(grantHistory.Entries) == numEntries {
+			continue
+		}
+		prunedKeys = append(prunedKeys, key)
+		if len(grantHistory.Entries) == 0 {
+			delete(timedSet, key)
+		} else {
+			timedSet[key] = grantHistory
+		}
+	}
+	return prunedKeys
 }
 
 type GrantHistory struct {

@@ -242,7 +242,7 @@ type DatabaseContextOptions struct {
 	DisablePublicAllDocs             bool              // Disable public access to the _all_docs endpoint for this database
 	StoreLegacyRevTreeData           *bool             // Whether to store additional data for legacy rev tree support in delta sync and replication backup revs
 	UseSystemMetadataCollection      bool              // Whether to use a system collection for SG metadata storage
-	EnableChannelHistoryCompaction   bool              // Whether document writes compact the channel history of the document
+	EnableChannelHistoryCompaction   bool              // Whether document writes and user loads compact their channel history
 }
 
 type ConfigPrincipals struct {
@@ -1063,6 +1063,13 @@ func (context *DatabaseContext) Authenticator(ctx context.Context) *auth.Authent
 		channelsWarningThreshold = context.Options.UnsupportedOptions.WarningThresholds.ChannelsPerUser
 	}
 
+	var purgeSequence func() uint64
+	if context.Options.EnableChannelHistoryCompaction && context.TimestampsManager != nil {
+		purgeSequence = func() uint64 {
+			return context.TimestampsManager.GetPurgeSequence(ctx)
+		}
+	}
+
 	// Authenticators are lightweight & stateless, so it's OK to return a new one every time
 	authenticator := auth.NewAuthenticator(context.MetadataStore, context, auth.AuthenticatorOptions{
 		ClientPartitionWindow:    context.ClientPartitionWindow(),
@@ -1072,6 +1079,7 @@ func (context *DatabaseContext) Authenticator(ctx context.Context) *auth.Authent
 		LogCtx:                   ctx,
 		Collections:              context.CollectionNames,
 		MetaKeys:                 context.MetadataKeys,
+		PurgeSequence:            purgeSequence,
 	})
 
 	return authenticator

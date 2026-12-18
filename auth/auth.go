@@ -45,6 +45,9 @@ type AuthenticatorOptions struct {
 	Collections map[string]map[string]struct{}
 	// MetaKeys generates key formats used to persist auth users, roles and sessions
 	MetaKeys *base.MetadataKeys
+	// PurgeSequence returns the sequence at or below which a user load compacts the user's channel history.
+	// A return of 0 skips compaction, and a nil PurgeSequence turns compaction off.
+	PurgeSequence func() uint64
 }
 
 // Interface for deriving the set of channels and roles a User/Role has access to.
@@ -197,6 +200,9 @@ func (auth *Authenticator) getPrincipal(docID string, factory func() Principal) 
 				changed = true
 			}
 		}
+		if auth.compactHistory(princ) {
+			changed = true
+		}
 
 		if changed {
 			// Save the updated doc:
@@ -221,6 +227,43 @@ func (auth *Authenticator) getPrincipal(docID string, factory func() Principal) 
 	}
 
 	return princ, nil
+}
+
+// compactHistory removes the channel history of a user that ended at or before the purge sequence in every collection
+// of the authenticator, and returns true if it removed any. It reads the purge sequence only when the user has channel history.
+func (auth *Authenticator) compactHistory(princ Principal) bool {
+	if auth.PurgeSequence == nil {
+		return false
+	}
+	if _, isUser := princ.(User); !isUser {
+		return false
+	}
+	var histories []TimedSetHistory
+	for scope, collections := range auth.Collections {
+		for collection := range collections {
+			if history := princ.CollectionChannelHistory(scope, collection); len(history) > 0 {
+				histories = append(histories, history)
+			}
+		}
+	}
+	if len(histories) == 0 {
+		return false
+	}
+	purgeSeq := auth.PurgeSequence()
+	if purgeSeq == 0 {
+		return false
+	}
+	compacted := false
+	for _, history := range histories {
+		if len(history.PruneHistoryBySequence(purgeSeq)) > 0 {
+			compacted = true
+		}
+	}
+	if !compacted {
+		return false
+	}
+	base.DebugfCtx(auth.LogCtx, base.KeyAccess, "Compacted channel history of %q at purge sequence %d", base.UD(princ.Name()), purgeSeq)
+	return true
 }
 
 // Rebuild channels computes the full set of channels for all collections defined for the authenticator.

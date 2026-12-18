@@ -1280,6 +1280,7 @@ Database:
     enable_channel_history_compaction:
       description: |-
         If `true`, Sync Gateway compacts the channel history of a document each time it writes that document.
+        Sync Gateway also compacts the channel history of a user each time it loads that user.
         Compaction removes channel history entries that are older than `client_partition_window_secs`.
       type: boolean
       default: false
