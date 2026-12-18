@@ -553,6 +553,9 @@ func TestPushReplicationAfterDbAuditConfigUpdate(t *testing.T) {
 // TestPushReplicationAfterCollectionConfigUpdate ensures a running push replication keeps pushing and checkpointing
 // after the database is reloaded by a keyspace _config/sync or _config/import_filter request that has completed.
 func TestPushReplicationAfterCollectionConfigUpdate(t *testing.T) {
+	if !base.IsEnterpriseEdition() {
+		t.Skip("CE keeps replications in memory, so a database reload removes them")
+	}
 	base.RequireNumTestBuckets(t, 2)
 
 	configUpdates := []struct {
