@@ -171,6 +171,8 @@ post:
                 $ref: ../../components/schemas.yaml#/DiagnosticFunctionLogging
     '404':
       $ref: ../../components/responses.yaml#/Not-found
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Document
   operationId: get_keyspace-sync

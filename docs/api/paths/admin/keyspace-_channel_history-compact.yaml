@@ -89,6 +89,8 @@ post:
             $ref: ../../components/schemas.yaml#/HTTP-Error
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
 
   tags:
     - Document

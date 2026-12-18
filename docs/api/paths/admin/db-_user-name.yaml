@@ -46,6 +46,8 @@ put:
       description: New user created
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Database Security
   operationId: put_db-_user-name

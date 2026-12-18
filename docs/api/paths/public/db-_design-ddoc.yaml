@@ -46,6 +46,8 @@ put:
       $ref: ../../components/responses.yaml#/ddoc-forbidden
     '404':
       $ref: ../../components/responses.yaml#/Not-found
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Unsupported
   operationId: put_db-_design-ddoc

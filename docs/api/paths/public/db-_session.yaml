@@ -63,6 +63,8 @@ post:
       $ref: ../../components/responses.yaml#/Invalid-CORS-LoginOrigin
     "401":
       $ref: ../../components/responses.yaml#/Unauthorized
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Session
   operationId: post_db-_session

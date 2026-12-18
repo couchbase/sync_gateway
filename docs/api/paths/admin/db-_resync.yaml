@@ -91,6 +91,8 @@ post:
       $ref: ../../components/responses.yaml#/request-problem
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '503':
       description: Service Unavailable
       content:
