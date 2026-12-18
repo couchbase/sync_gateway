@@ -157,6 +157,11 @@ func (lds *LeakyDataStore) SetRaw(ctx context.Context, k string, exp uint32, opt
 	return lds.dataStore.SetRaw(ctx, k, exp, opts, v)
 }
 func (lds *LeakyDataStore) Delete(ctx context.Context, k string) error {
+	if cb := lds.bucket.getDeleteCallback(); cb != nil {
+		if err := cb(k); err != nil {
+			return err
+		}
+	}
 	return lds.dataStore.Delete(ctx, k)
 }
 func (lds *LeakyDataStore) Remove(ctx context.Context, k string, cas uint64) (casOut uint64, err error) {
