@@ -2327,8 +2327,10 @@ Startup-config:
             The maximum size, in bytes, of an HTTP request body. For a body sent with `Content-Encoding: gzip`, the size after decompression is also limited.
 
             A request with a larger body fails with status 413. Set to 0 for no limit.
+
+            Whatever this is set to, endpoints that can be called without credentials, such as `POST /{db}/_session`, accept a body of at most 1 MiB, and a gzip body fails with status 413 if it decompresses to more than 20 MiB and to more than 100 times its compressed size.
           type: integer
-          default: 67108864
+          default: 0
         metrics_interface:
           description: |-
             Network interface to bind metrics API to.

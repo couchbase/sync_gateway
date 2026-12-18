@@ -298,10 +298,12 @@ func (h *handler) invoke(method handlerMethod, accessPermissions []Permission, r
 	if err == nil {
 		err = method(h) // Call the actual handler code
 	}
-	// The code that read the body may have wrapped or replaced the error from the size limit (for example as a 400 for
-	// bad JSON), so report any failed request whose body went past the limit as 413.
-	if err != nil && h.requestBody.sizeLimitExceeded() {
-		return requestTooLargeError(h.requestBody.sizeLimit.maxSize)
+	// The code that read the body may have wrapped or replaced the error from a size limit (for example as a 400 for
+	// bad JSON), so report any failed request whose body went past a limit as 413.
+	if err != nil {
+		if limitErr := h.requestBody.sizeLimitErr(); limitErr != nil {
+			return limitErr
+		}
 	}
 	return err
 }
@@ -388,15 +390,18 @@ func (h *handler) validateAndWriteHeaders(method handlerMethod, accessPermission
 		}
 	}
 
-	// Limit the body before anything reads it, including the session endpoint that reads it before any credentials are
-	// checked, so that no request can make Sync Gateway hold far more memory than the limit.
-	maxRequestSize := h.server.Config.API.maxRequestSize()
-	if maxRequestSize > 0 && h.rq.ContentLength > maxRequestSize {
-		return requestTooLargeError(maxRequestSize)
+	// Limit the body before anything reads it. Routes that anyone can call, such as POST /{db}/_session, read the body
+	// before any credentials are checked, so they get a small limit whatever api.max_request_size is.
+	maxRequestSize, maxRequestSizeSetting := h.server.Config.API.maxRequestSize(), "api.max_request_size"
+	if h.privs == publicPrivs && (maxRequestSize <= 0 || maxRequestSize > publicAuthMaxRequestSize) {
+		maxRequestSize, maxRequestSizeSetting = publicAuthMaxRequestSize, ""
 	}
-	h.requestBody, err = newLimitedReaderCounter(h.rq.Body, h.rq.Header.Get("Content-Encoding"), maxRequestSize)
+	h.requestBody, err = newLimitedReaderCounter(h.rq.Body, h.rq.Header.Get("Content-Encoding"), maxRequestSize, maxRequestSizeSetting)
 	if err != nil {
 		return err
+	}
+	if maxRequestSize > 0 && h.rq.ContentLength > maxRequestSize {
+		return h.requestBody.sizeLimit.fail(h.requestBody.sizeLimit.tooLargeError())
 	}
 	h.rq.Header.Del("Content-Encoding") // to prevent double decoding later on
 

@@ -44,7 +44,6 @@ func DefaultStartupConfig(defaultLogFilePath string) StartupConfig {
 			AdminInterface:     DefaultAdminInterface,
 			MetricsInterface:   DefaultMetricsInterface,
 			MaximumConnections: DefaultMaxIncomingConnections,
-			MaxRequestSize:     new(DefaultMaxRequestSize),
 			CompressResponses:  new(true),
 			HTTPS: HTTPSConfig{
 				TLSMinimumVersion: "tlsv1.2",
@@ -134,7 +133,7 @@ type APIConfig struct {
 
 	Pretty             *bool  `json:"pretty,omitempty"               help:"Pretty-print JSON responses"`
 	MaximumConnections uint   `json:"max_connections,omitempty"      help:"Max # of incoming HTTP connections to accept"`
-	MaxRequestSize     *int64 `json:"max_request_size,omitempty"     help:"Maximum size in bytes of an HTTP request body, after decompression. 0 for no limit"`
+	MaxRequestSize     *int64 `json:"max_request_size,omitempty"     help:"Maximum size in bytes of an HTTP request body, as sent and after decompression. 0 for no limit"`
 	CompressResponses  *bool  `json:"compress_responses,omitempty"   help:"If false, disables compression of HTTP responses"`
 	HideProductVersion *bool  `json:"hide_product_version,omitempty" help:"Whether product versions removed from Server headers and REST API responses"`
 

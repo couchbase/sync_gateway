@@ -38,7 +38,7 @@ const kMinCompressedJSONSize = 300
 
 // ReadJSONFromMIME parses a JSON MIME body, unmarshalling it into "into".
 // Closes the input io.ReadCloser once done.
-// sizeLimit, if not nil, limits the size of a gzip body after decompression.
+// sizeLimit, if not nil, holds the limits of the request body that input is part of.
 func ReadJSONFromMIME(headers http.Header, input io.ReadCloser, into any, sizeLimit *requestSizeLimit) error {
 	err := ReadJSONFromMIMERawErr(headers, input, into, sizeLimit)
 	if err != nil {
@@ -73,8 +73,9 @@ func ReadJSONFromMIMERawErr(headers http.Header, input io.ReadCloser, into any, 
 	return err
 }
 
-// processContentEncoding performs the Content-Type validation and Content-Encoding check. sizeLimit, if not nil,
-// limits the size of a gzip body after decompression, since a small gzip body can decompress to many times its size.
+// processContentEncoding performs the Content-Type validation and Content-Encoding check. A small gzip body can
+// decompress to many times its size, so gzip is decompressed within the limits of sizeLimit, the limits of the request
+// body that input is part of. If sizeLimit is nil, input is limited as a whole body on its own.
 func processContentEncoding(headers http.Header, input io.ReadCloser, expectedContentTypeMime string, sizeLimit *requestSizeLimit) (io.ReadCloser, error) {
 	contentType := headers.Get("Content-Type")
 	if contentType != "" && !strings.HasPrefix(contentType, expectedContentTypeMime) {
@@ -82,11 +83,11 @@ func processContentEncoding(headers http.Header, input io.ReadCloser, expectedCo
 	}
 	switch headers.Get("Content-Encoding") {
 	case "gzip":
-		gzipReader, err := gzip.NewReader(input)
+		gzipReader, err := newGzipLimitReader(input, sizeLimit)
 		if err != nil {
 			return input, err
 		}
-		input = newLimitedReadCloser(gzipReader, sizeLimit)
+		input = gzipReader
 	case "":
 		break
 	default:
@@ -221,8 +222,8 @@ func WriteRevisionAsPart(ctx context.Context, cblReplicationPullStats *base.CBLR
 	}
 }
 
-// ReadMultipartDocument reads a multipart document. sizeLimit, if not nil, limits the size of a gzip JSON part after
-// decompression.
+// ReadMultipartDocument reads a multipart document. sizeLimit, if not nil, holds the limits of the request body, which
+// also apply to a gzip JSON part.
 func ReadMultipartDocument(reader *multipart.Reader, sizeLimit *requestSizeLimit) (db.Body, error) {
 	// First read the main JSON document body:
 	mainPart, err := reader.NextPart()

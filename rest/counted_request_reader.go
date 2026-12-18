@@ -9,7 +9,6 @@
 package rest
 
 import (
-	"compress/gzip"
 	"io"
 	"net/http"
 
@@ -44,35 +43,37 @@ func (w *wireByteCounter) Close() error {
 }
 
 // newLimitedReaderCounter returns a CountedRequestReader for a request body that fails with a 413 error once more than
-// maxSize bytes are read, counting bytes after decompression for a gzip body. A maxSize of 0 or less means no limit.
-func newLimitedReaderCounter(body io.ReadCloser, contentEncoding string, maxSize int64) (*CountedRequestReader, error) {
-	sizeLimit := &requestSizeLimit{maxSize: maxSize}
+// maxSize bytes are read, as sent or after decompression, or once a gzip body decompresses past gzipMaxRatio times its
+// size. A maxSize of 0 or less means no maxSize. maxSizeSetting names the setting that set maxSize, if any.
+func newLimitedReaderCounter(body io.ReadCloser, contentEncoding string, maxSize int64, maxSizeSetting string) (*CountedRequestReader, error) {
+	sizeLimit := &requestSizeLimit{maxSize: maxSize, maxSizeSetting: maxSizeSetting}
 	if body == nil {
 		body = http.NoBody
 	}
 	// The body as sent is limited as well, so that draining it for the bytes read stat also stops at the limit.
-	limitedBody := newLimitedReadCloser(body, sizeLimit)
-	wire := &wireByteCounter{reader: limitedBody}
+	sizeLimit.wire = &wireByteCounter{reader: newLimitedReadCloser(body, sizeLimit)}
+	c := &CountedRequestReader{reader: sizeLimit.wire, wire: sizeLimit.wire, sizeLimit: sizeLimit}
 	switch contentEncoding {
 	case "":
-		c := &CountedRequestReader{reader: wire, wire: wire, sizeLimit: sizeLimit}
 		return c, nil
 	case "gzip":
-		gzipReader, err := gzip.NewReader(wire)
+		gzipReader, err := newGzipLimitReader(sizeLimit.wire, sizeLimit)
 		if err != nil {
 			return nil, err
 		}
-		// A small gzip body can decompress to many times its size, so the decompressed bytes need their own limit.
-		c := &CountedRequestReader{reader: newLimitedReadCloser(gzipReader, sizeLimit), wire: wire, sizeLimit: sizeLimit}
+		c.reader = gzipReader
 		return c, nil
 	default:
 		return nil, base.HTTPErrorf(http.StatusUnsupportedMediaType, "Unsupported Content-Encoding; use gzip")
 	}
 }
 
-// sizeLimitExceeded returns true if a read of the body went past the request size limit.
-func (c *CountedRequestReader) sizeLimitExceeded() bool {
-	return c != nil && c.sizeLimit != nil && c.sizeLimit.exceeded.Load()
+// sizeLimitErr returns the error for a body that went past a size limit, or nil if no limit was hit.
+func (c *CountedRequestReader) sizeLimitErr() *base.HTTPError {
+	if c == nil {
+		return nil
+	}
+	return c.sizeLimit.limitErr()
 }
 
 // Read overrides the Read method from io package that will add the number of bytes read to the CountedRequestReader struct for
