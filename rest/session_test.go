@@ -514,13 +514,13 @@ func TestSessionAPI(t *testing.T) {
 	}
 
 	// DELETE the users
-	RequireStatus(t, rt.SendAdminRequest("DELETE", "/db/_user/user1", ""), 200)
+	rt.DeleteUser("user1")
 	RequireStatus(t, rt.SendAdminRequest("GET", "/db/_user/user1", ""), 404)
 
-	RequireStatus(t, rt.SendAdminRequest("DELETE", "/db/_user/user2", ""), 200)
+	rt.DeleteUser("user2")
 	RequireStatus(t, rt.SendAdminRequest("GET", "/db/_user/user2", ""), 404)
 
-	RequireStatus(t, rt.SendAdminRequest("DELETE", "/db/_user/user3", ""), 200)
+	rt.DeleteUser("user3")
 	RequireStatus(t, rt.SendAdminRequest("GET", "/db/_user/user3", ""), 404)
 
 }
@@ -843,7 +843,7 @@ func TestDisabledUserSessionRejected(t *testing.T) {
 	require.NoError(t, base.JSONUnmarshal(resp.BodyBytes(), &oneTimeSession))
 	require.NotEmpty(t, oneTimeSession.SessionID)
 
-	RequireStatus(t, rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, `{"disabled":true}`), http.StatusOK)
+	rt.DisableUser(username)
 
 	// basic auth is already rejected for a disabled user
 	RequireStatus(t, rt.SendUserRequest(http.MethodGet, "/{{.keyspace}}/doc2", "", username), http.StatusUnauthorized)
@@ -871,7 +871,7 @@ func TestRejectedSessionNotExtended(t *testing.T) {
 		{
 			name: "disabled user",
 			rejectAction: func(rt *RestTester, username string) {
-				RequireStatus(rt.TB(), rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, `{"disabled":true}`), http.StatusOK)
+				rt.DisableUser(username)
 			},
 		},
 		{
