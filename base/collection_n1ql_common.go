@@ -245,7 +245,8 @@ func waitForIndexExistence(ctx context.Context, store N1QLStore, indexName strin
 
 // buildIndexNotFoundRecreateAfter is the number of BUILD INDEX attempts that may fail with "not found" before
 // BuildDeferredIndexesWithRecreate stops treating it as a propagation delay and creates the indexes again.
-// With the 1s doubling sleeper this allows about 7s on average for a new index to show up in system:indexes.
+// The recreate runs on the 3rd attempt, after sleeps of about 1s and 2s, so a new index has about 3s on average to
+// show up in system:indexes.
 const buildIndexNotFoundRecreateAfter = 3
 
 // BuildDeferredIndexes issues a build command for any deferred sync gateway indexes associated with the N1QLStore keyspace.
