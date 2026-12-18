@@ -297,3 +297,28 @@ func TestRequestSizeLimitBodyCompleteBeforeLimit(t *testing.T) {
 	RequireStatus(t, resp, http.StatusRequestEntityTooLarge)
 	RequireStatus(t, rt.SendAdminRequest(http.MethodGet, "/{{.keyspace}}/doc", ""), http.StatusNotFound)
 }
+
+// TestRequestSizeLimitSessionBasicAuth checks that a login body over the limit doesn't create a session, even when the
+// request has valid Basic auth that POST /{db}/_session would otherwise fall back to.
+func TestRequestSizeLimitSessionBasicAuth(t *testing.T) {
+	rt := NewRestTester(t, nil)
+	defer rt.Close()
+	rt.CreateUser("alice", nil)
+
+	for _, gzipped := range []bool{false, true} {
+		body := sessionBody(int(publicAuthMaxRequestSize))
+		if gzipped {
+			body = gzipBytes(t, body)
+		}
+		rq := Request(http.MethodPost, "/"+rt.GetDatabase().Name+"/_session", string(body))
+		rq.Header.Set("Content-Type", "application/json")
+		if gzipped {
+			rq.Header.Set("Content-Encoding", "gzip")
+		}
+		rq.ContentLength = -1
+		rq.SetBasicAuth("alice", RestTesterDefaultUserPassword)
+		resp := rt.Send(rq)
+		RequireStatus(t, resp, http.StatusRequestEntityTooLarge)
+		assert.Empty(t, resp.Header().Values("Set-Cookie"), "gzipped=%v", gzipped)
+	}
+}
