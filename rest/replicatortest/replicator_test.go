@@ -550,6 +550,97 @@ func TestPushReplicationAfterDbAuditConfigUpdate(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
+// TestPushReplicationAfterCollectionConfigUpdate ensures a running push replication keeps pushing and checkpointing
+// after the database is reloaded by a keyspace _config/sync or _config/import_filter request that has completed.
+func TestPushReplicationAfterCollectionConfigUpdate(t *testing.T) {
+	if !base.IsEnterpriseEdition() {
+		t.Skip("CE keeps replications in memory, so a database reload removes them")
+	}
+	base.RequireNumTestBuckets(t, 2)
+
+	configUpdates := []struct {
+		method   string
+		endpoint string
+		body     string
+	}{
+		{http.MethodPut, "_config/sync", `function(doc){channel(doc.channels);}`},
+		{http.MethodDelete, "_config/sync", ""},
+		{http.MethodPut, "_config/import_filter", `function(doc){return true;}`},
+		{http.MethodDelete, "_config/import_filter", ""},
+	}
+	collectionModes := []struct {
+		name               string
+		newRestTester      func(t *testing.T) *rest.RestTester
+		collectionsEnabled bool
+	}{
+		{
+			name: "default collection",
+			newRestTester: func(t *testing.T) *rest.RestTester {
+				rt := rest.NewRestTesterDefaultCollection(t, &rest.RestTesterConfig{PersistentConfig: true})
+				rest.RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
+				return rt
+			},
+			// Without collections, the push changes feed runs on the replicator's context, so a cancelled context
+			// stops documents from being pushed, not only checkpoints.
+			collectionsEnabled: false,
+		},
+		{
+			name:               "named collection",
+			newRestTester:      func(t *testing.T) *rest.RestTester { return rest.NewRestTesterPersistentConfig(t) },
+			collectionsEnabled: base.TestsUseNamedCollections(),
+		},
+	}
+	for _, mode := range collectionModes {
+		for _, update := range configUpdates {
+			t.Run(fmt.Sprintf("%s/%s %s", mode.name, update.method, update.endpoint), func(t *testing.T) {
+				activeRT := mode.newRestTester(t)
+				t.Cleanup(activeRT.Close)
+				passiveRT := mode.newRestTester(t)
+				t.Cleanup(passiveRT.Close)
+
+				const username = "alice"
+				passiveRT.CreateUser(username, []string{"*"})
+				passiveDBURL := userDBURL(passiveRT, username)
+
+				const replicationID = "rep1"
+				replicationConfig, err := base.JSONMarshal(db.ReplicationConfig{
+					ID:                 replicationID,
+					Direction:          db.ActiveReplicatorTypePush,
+					Remote:             passiveDBURL.String(),
+					Continuous:         true,
+					CollectionsEnabled: mode.collectionsEnabled,
+				})
+				require.NoError(t, err)
+				rest.RequireStatus(t, activeRT.SendAdminRequest(http.MethodPost, "/{{.db}}/_replication/", string(replicationConfig)), http.StatusCreated)
+				activeRT.WaitForReplicationStatus(replicationID, db.ReplicationStateRunning)
+
+				version := activeRT.CreateTestDoc("doc1")
+				passiveRT.WaitForVersion("doc1", version)
+
+				// RestTester requests use a context that is never cancelled, so go over real HTTP to get net/http behaviour.
+				configURL := adminDBURL(activeRT)
+				configURL.Path = "/" + activeRT.GetSingleKeyspace() + "/" + update.endpoint
+				req, err := http.NewRequest(update.method, configURL.String(), strings.NewReader(update.body))
+				require.NoError(t, err)
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				activeRT.WaitForDBOnline()
+				activeRT.WaitForReplicationStatus(replicationID, db.ReplicationStateRunning)
+
+				version = activeRT.CreateTestDoc("doc2")
+				passiveRT.WaitForVersion("doc2", version)
+
+				changes := activeRT.WaitForChanges(2, "/{{.keyspace}}/_changes?since=0", "", true)
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					assert.Equal(c, changes.Last_Seq.String(), activeRT.GetReplicationStatus(replicationID).LastSeqPush)
+				}, 20*time.Second, 50*time.Millisecond)
+			})
+		}
+	}
+}
+
 // TestPullReplicationAPI
 //   - Starts 2 RestTesters, one active, and one passive.
 //   - Creates documents on rt2.
