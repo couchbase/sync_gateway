@@ -103,12 +103,13 @@ func TestBuildDeferredIndexesWithRecreate(t *testing.T) {
 			wantRecreateCalls: 1,
 		},
 		{
+			// The build still can't find the index after a failed recreate, so the next attempt recreates again.
 			name:              "recreate error is retried",
-			buildErrs:         []error{indexNotFoundErr, indexNotFoundErr, indexNotFoundErr},
+			buildErrs:         []error{indexNotFoundErr, indexNotFoundErr, indexNotFoundErr, indexNotFoundErr},
 			withRecreate:      true,
 			recreateErr:       errors.New("recreate failed"),
-			wantBuildCalls:    4,
-			wantRecreateCalls: 1,
+			wantBuildCalls:    5,
+			wantRecreateCalls: 2,
 		},
 		{
 			name:           "nil recreate only retries the build",

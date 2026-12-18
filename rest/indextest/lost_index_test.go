@@ -84,11 +84,22 @@ func TestInitializeIndexesRecreatesLostIndex(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, creates.count(lostIndexName), 2, "expected %s to be created again after the first create was lost", lostIndexName)
 
-	metadataStore := rt.GetDatabase().MetadataStore
+	// Indexes are created on the primary store of a dual metadata store, as in ServerContext.
+	var metadataStore base.DataStore = rt.GetDatabase().MetadataStore
+	if dual, isDual := metadataStore.(*base.MetadataStore); isDual {
+		metadataStore = dual.Primary()
+	}
 	n1qlStore, ok := base.AsN1QLStore(metadataStore)
 	require.True(t, ok, "metadata store %T is not a N1QLStore", metadataStore)
-	// system:all_indexes, unlike system:indexes, includes indexes on _system._mobile.
-	indexesMeta, err := base.GetSystemCollectionIndexesMeta(base.TestCtx(t), n1qlStore, metadataStore.ScopeName(), metadataStore.CollectionName(), []string{lostIndexName})
+	// Look the index up the same way InitializeIndexes does: system:indexes leaves out _system._mobile, and the
+	// system:all_indexes lookup doesn't match _default._default.
+	var indexesMeta map[string]base.IndexMeta
+	var err error
+	if base.IsMobileSystemCollection(n1qlStore) {
+		indexesMeta, err = base.GetSystemCollectionIndexesMeta(base.TestCtx(t), n1qlStore, n1qlStore.ScopeName(), n1qlStore.CollectionName(), []string{lostIndexName})
+	} else {
+		indexesMeta, err = base.GetIndexesMeta(base.TestCtx(t), n1qlStore, []string{lostIndexName})
+	}
 	require.NoError(t, err)
 	lostIndexMeta, ok := indexesMeta[lostIndexName]
 	require.True(t, ok, "expected index %s to exist", lostIndexName)
