@@ -48,9 +48,11 @@ func gzipBytes(t *testing.T, data []byte) []byte {
 	return buf.Bytes()
 }
 
-// sessionBody returns a login body whose name is nameLength bytes long.
-func sessionBody(nameLength int) []byte {
-	return []byte(`{"name":"` + strings.Repeat("a", nameLength) + `","password":"x"}`)
+// sessionBody returns a login body whose password is passwordLength bytes long. The size goes in the password, not the
+// name, because a user lookup with a name past the 250 byte KV key limit fails on Couchbase Server instead of returning
+// not found, and not in an extra field, because the decoder rejects unknown fields before it reads their values.
+func sessionBody(passwordLength int) []byte {
+	return []byte(`{"name":"a","password":"` + strings.Repeat("a", passwordLength) + `"}`)
 }
 
 // sendSessionRequest sends POST /{db}/_session with body. If unknownLength is true, the request has no Content-Length,
