@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/couchbase/sync_gateway/base"
+	"github.com/couchbase/sync_gateway/db"
 	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
 )
@@ -321,4 +322,19 @@ func TestRequestSizeLimitSessionBasicAuth(t *testing.T) {
 		RequireStatus(t, resp, http.StatusRequestEntityTooLarge)
 		assert.Empty(t, resp.Header().Values("Set-Cookie"), "gzipped=%v", gzipped)
 	}
+}
+
+// TestRequestSizeLimitFormBody checks that a route which parses a form body, rather than reading the body itself, is
+// limited too. The OIDC test provider's token endpoint can be called without credentials, so it has the 1 MiB limit.
+func TestRequestSizeLimitFormBody(t *testing.T) {
+	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+	defer rt.Close()
+	dbConfig := rt.NewDbConfig()
+	dbConfig.Unsupported = &db.UnsupportedOptions{OidcTestProvider: &db.OidcTestProviderOptions{Enabled: true}}
+	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
+
+	rq := Request(http.MethodPost, "/db/_oidc_testing/token", "grant_type="+strings.Repeat("a", int(publicAuthMaxRequestSize)))
+	rq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rq.ContentLength = -1
+	RequireStatus(t, rt.Send(rq), http.StatusRequestEntityTooLarge)
 }

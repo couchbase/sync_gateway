@@ -403,6 +403,8 @@ func (h *handler) validateAndWriteHeaders(method handlerMethod, accessPermission
 		return h.requestBody.sizeLimit.fail(h.requestBody.sizeLimit.tooLargeError())
 	}
 	h.rq.Header.Del("Content-Encoding") // to prevent double decoding later on
+	// Code that reads h.rq.Body rather than h.requestBody, such as FormValue, gets the same limits.
+	h.rq.Body = h.requestBody
 
 	if h.shouldShowProductVersion() {
 		h.setHeader("Server", base.VersionString)
