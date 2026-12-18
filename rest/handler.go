@@ -298,12 +298,11 @@ func (h *handler) invoke(method handlerMethod, accessPermissions []Permission, r
 	if err == nil {
 		err = method(h) // Call the actual handler code
 	}
-	// The code that read the body may have wrapped or replaced the error from a size limit (for example as a 400 for
-	// bad JSON), so report any failed request whose body went past a limit as 413.
-	if err != nil {
-		if limitErr := h.requestBody.sizeLimitErr(); limitErr != nil {
-			return limitErr
-		}
+	// The code that read the body may have wrapped, replaced or ignored the error from a size limit (for example as a
+	// 400 for bad JSON, or a form parser that drops read errors), so report any request whose body went past a limit
+	// as 413.
+	if limitErr := h.requestBody.sizeLimitErr(); limitErr != nil {
+		return limitErr
 	}
 	return err
 }

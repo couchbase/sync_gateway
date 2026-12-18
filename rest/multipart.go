@@ -69,7 +69,11 @@ func ReadJSONFromMIMERawErr(headers http.Header, input io.ReadCloser, into any, 
 	decoder.UseNumber()
 	err = decoder.Decode(into)
 	_ = input.Close()
-
+	// The decoder can finish a document from the bytes read before a limit and never see the limit error, so check the
+	// limit before the caller acts on the document.
+	if limitErr := sizeLimit.limitErr(); limitErr != nil {
+		return limitErr
+	}
 	return err
 }
 

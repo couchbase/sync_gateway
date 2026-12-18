@@ -278,3 +278,22 @@ func TestMaxRequestSizeValidation(t *testing.T) {
 	require.NoError(t, config.Validate(context.Background(), base.IsEnterpriseEdition()))
 	require.Equal(t, int64(testMaxRequestSize), config.API.maxRequestSize())
 }
+
+// TestRequestSizeLimitBodyCompleteBeforeLimit checks that a body which goes past api.max_request_size is rejected even
+// when the JSON in it ends within the limit. A JSON decoder can finish the document from the bytes read before the
+// limit and never see the limit error, so the handler would otherwise write the document and succeed.
+func TestRequestSizeLimitBodyCompleteBeforeLimit(t *testing.T) {
+	// JSON decoders read in power of two sizes, so a limit that isn't one makes the read that returns the end of the
+	// JSON also go past the limit, rather than stopping exactly at it.
+	const maxRequestSize = testMaxRequestSize + 100
+	rt := newRequestSizeLimitRestTester(t, maxRequestSize)
+	defer rt.Close()
+
+	doc := `{"a":"` + strings.Repeat("a", maxRequestSize-8) + `"}`
+	require.Len(t, doc, maxRequestSize)
+	rq := Request(http.MethodPut, rt.mustTemplateResource("/{{.keyspace}}/doc"), doc+" ")
+	rq.ContentLength = -1
+	resp := ServeTestRequest(rt.TestAdminHandler(), rq)
+	RequireStatus(t, resp, http.StatusRequestEntityTooLarge)
+	RequireStatus(t, rt.SendAdminRequest(http.MethodGet, "/{{.keyspace}}/doc", ""), http.StatusNotFound)
+}

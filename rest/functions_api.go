@@ -76,6 +76,10 @@ func (h *handler) getFunctionArgs(maxSize *int) (string, map[string]any, error) 
 		decoder := json.NewDecoder(input)
 		err = decoder.Decode(&args)
 		_ = input.Close()
+		// The decoder can finish from the bytes read before a size limit and never see the limit error.
+		if limitErr := h.requestBody.sizeLimitErr(); limitErr != nil {
+			return "", nil, limitErr
+		}
 		if err == nil {
 			err := db.CheckRequestSize(decoder.InputOffset(), maxSize)
 			if err != nil {
