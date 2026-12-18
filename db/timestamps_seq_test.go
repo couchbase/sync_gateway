@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/couchbase/sync_gateway/auth"
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/channels"
 	"github.com/couchbase/sync_gateway/testing/assert"
@@ -1773,6 +1774,58 @@ func TestTimestampsDatabaseCompactionDisabled(t *testing.T) {
 	assert.True(t, slices.ContainsFunc(stored.ChannelSet, func(entry ChannelSetEntry) bool {
 		return entry.Name == "A" && entry.End == doc.Sequence
 	}), "the removal of channel A must stay in the channel set: %+v", stored.ChannelSet)
+}
+
+// TestTimestampsDatabaseCompactsUserAccessHistory makes sure that a user load removes the channel history that ended at
+// or before the purge sequence when channel history compaction is enabled, and keeps it when compaction is disabled.
+func TestTimestampsDatabaseCompactsUserAccessHistory(t *testing.T) {
+	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
+	const username = "alice"
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			db, ctx := setupTimestampsTestDB(t, base.GetTestBucket(t), DatabaseContextOptions{
+				ClientPartitionWindow:          &purgeInterval,
+				EnableChannelHistoryCompaction: enabled,
+			}, newTestClock(clockStart).Now)
+			defer db.Close(ctx)
+			collection := GetSingleDatabaseCollection(t, db.DatabaseContext)
+			scopeName, collectionName := collection.ScopeName, collection.Name
+
+			setAdminChannels := func(chans ...string) {
+				_, _, err := db.UpdatePrincipal(ctx, &auth.PrincipalConfig{
+					Name:     new(username),
+					Password: new("password"),
+					CollectionAccess: map[string]map[string]*auth.CollectionAccessConfig{
+						scopeName: {collectionName: {ExplicitChannels_: base.SetFromArray(chans)}},
+					},
+				}, true, true)
+				require.NoError(t, err)
+			}
+			accessHistory := func() auth.TimedSetHistory {
+				user, err := db.Authenticator(ctx).GetUser(username)
+				require.NoError(t, err)
+				require.NotNil(t, user)
+				return user.CollectionChannelHistory(scopeName, collectionName)
+			}
+
+			setAdminChannels("A", "B")
+			setAdminChannels("B")
+			// Start's entry is not a purge interval old yet, so this load rebuilds the channels and keeps the revocation
+			require.Equal(t, uint64(0), db.TimestampsManager.GetPurgeSequence(ctx))
+			historyA, ok := accessHistory()["A"]
+			require.True(t, ok, "the revocation of channel A must be in the history")
+			require.Len(t, historyA.Entries, 1)
+			removedA := historyA.Entries[0].EndSeq
+
+			db.TimestampsManager.updateTimestampsArray(TimestampsSeqArray{Timestamps: []TimestampsSeqPair{
+				{Seq: removedA, Timestamp: clockStart.Add(-purgeInterval).Unix()},
+			}})
+			require.Equal(t, removedA, db.TimestampsManager.GetPurgeSequence(ctx))
+
+			_, ok = accessHistory()["A"]
+			assert.Equal(t, !enabled, ok, "the revocation of channel A must be compacted only when compaction is enabled")
+		})
+	}
 }
 
 // TestTimestampsDatabaseImportBeforeStart makes sure that a document imported before StartOnlineProcesses starts the
