@@ -58,6 +58,7 @@ func registerConfigFlags(config *StartupConfig, fs *flag.FlagSet) map[string]con
 		"api.idle_timeout":                                  {config: &config.API.IdleTimeout, flagValue: fs.String("api.idle_timeout", "", "The maximum amount of time to wait for the next request when keep-alives are enabled")},
 		"api.pretty":                                        {config: &config.API.Pretty, flagValue: fs.Bool("api.pretty", false, "Pretty-print JSON responses")},
 		"api.max_connections":                               {config: &config.API.MaximumConnections, flagValue: fs.Uint("api.max_connections", 0, "Max # of incoming HTTP connections to accept")},
+		"api.max_request_size":                              {config: &config.API.MaxRequestSize, flagValue: fs.Int64("api.max_request_size", 0, "Maximum size in bytes of an HTTP request body, as sent and after decompression. 0 for no limit")},
 		"api.compress_responses":                            {config: &config.API.CompressResponses, flagValue: fs.Bool("api.compress_responses", false, "If false, disables compression of HTTP responses")},
 		"api.hide_product_version":                          {config: &config.API.HideProductVersion, flagValue: fs.Bool("api.hide_product_version", false, "Whether product versions removed from Server headers and REST API responses")},
 
