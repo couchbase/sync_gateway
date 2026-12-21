@@ -970,17 +970,17 @@ func (h *handler) handlePutDbConfig() (err error) {
 	// As a create does, load the config before persisting it, so that a config that cannot load never reaches the bucket.
 	_, loadedDbConfig, err := h.server.BootstrapContext.getRegistryAndDatabase(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbName)
 	if err != nil {
-		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
+		return h.rollBackDbConfigUpdate(contextNoCancel, bucket, dbName, err)
 	}
 	if loadedDbConfig == nil {
-		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, base.ErrNotFound)
+		return h.rollBackDbConfigUpdate(contextNoCancel, bucket, dbName, base.ErrNotFound)
 	}
 	previousAuditEnabled, _ := loadedDbConfig.IsAuditLoggingEnabled()
 	if err := h.mergeDbConfigUpdate(loadedDbConfig, dbConfig, validateOIDC); err != nil {
-		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
+		return h.rollBackDbConfigUpdate(contextNoCancel, bucket, dbName, err)
 	}
 	if err := h.loadDbConfig(contextNoCancel, bucket, dbName, loadedDbConfig); err != nil {
-		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
+		return h.rollBackDbConfigUpdate(contextNoCancel, bucket, dbName, err)
 	}
 
 	updatedDbConfig := loadedDbConfig
@@ -1001,7 +1001,7 @@ func (h *handler) handlePutDbConfig() (err error) {
 		return bucketDbConfig, nil
 	})
 	if err != nil {
-		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
+		return h.rollBackDbConfigUpdate(contextNoCancel, bucket, dbName, err)
 	}
 	if updatedDbConfig != loadedDbConfig {
 		if err := h.updateConfigAndReloadDatabase(contextNoCancel, dbName, bucket, cas, updatedDbConfig); err != nil {
@@ -1106,19 +1106,23 @@ func (h *handler) loadDbConfig(ctx base.NonCancellableContext, bucket, dbName st
 }
 
 // rollBackDbConfigUpdate reloads the config in the bucket after a failed update, and returns the update's error.
-func (h *handler) rollBackDbConfigUpdate(ctx base.NonCancellableContext, dbName string, err error) error {
+func (h *handler) rollBackDbConfigUpdate(ctx base.NonCancellableContext, bucket, dbName string, err error) error {
 	base.WarnfCtx(h.ctx(), "Couldn't update config for database - rolling back: %v", err)
 	h.server._databasesLock.Lock()
 	defer h.server._databasesLock.Unlock()
 	// failed to start the new database config - rollback and return the original error for the user
 	// pass forceReload flag down stack to reset the cas to force the reload of the previous config from the bucket
 	found, fetchErr := h.server._fetchAndLoadDatabase(ctx, dbName, true)
-	if !found && (fetchErr == nil || errors.Is(fetchErr, base.ErrNotFound)) {
-		// The config is gone from the bucket, so stop running the database that the update loaded.
-		h.server._removeDatabase(ctx.Ctx, dbName)
-	} else if fetchErr != nil {
-		base.WarnfCtx(h.ctx(), "got error rolling back database %q after failed update: %v", base.UD(dbName), fetchErr)
+	if found {
+		return err
 	}
+	// The fetch also reports a failed read as not found, so confirm in the bucket that the config is gone. TODO: CBG-6298
+	_, bucketDbConfig, lookupErr := h.server.BootstrapContext.getRegistryAndDatabase(ctx.Ctx, bucket, h.server.Config.Bootstrap.ConfigGroupID, dbName)
+	if lookupErr == nil && bucketDbConfig == nil {
+		h.server._removeDatabase(ctx.Ctx, dbName)
+		return err
+	}
+	base.WarnfCtx(h.ctx(), "got error rolling back database %q after failed update: %v", base.UD(dbName), errors.Join(fetchErr, lookupErr))
 	return err
 }
 

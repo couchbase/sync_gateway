@@ -336,7 +336,7 @@ func TestUpsertRetryRejectsConfigThatFailsToLoad(t *testing.T) {
 	assert.Contains(t, resp.BodyString(), "delta_sync.rev_max_age_seconds: 400 must not be less than the configured old_rev_expiry_seconds: 500")
 
 	// Whatever A returned, every node must still run the database from the config in the bucket.
-	requireDbOnEveryNode(rtc)
+	rtc.ForEachNode(func(rt *RestTester) { requireRunsBucketDbConfig(rt) })
 }
 
 // TestUpsertIfMatchChangedDuringLoad checks that an upsert with If-Match fails when another node updates the config
@@ -408,31 +408,46 @@ func TestUpsertRegistryWriteBetweenReadAndWrite(t *testing.T) {
 }
 
 // TestUpsertConfigChangedBetweenReadAndWrite lands an upsert from node B between node A's read and write of the
-// registry. A's retry must merge onto B's config, write both changes, and reload once.
+// registry. A's retry must merge onto B's config and write both changes. A then reloads once, and if that reload
+// fails, the merged config is already in the bucket and must stay there.
 func TestUpsertConfigChangedBetweenReadAndWrite(t *testing.T) {
-	ctx := base.TestCtx(t)
-	var dbLoads dbLoadHook
-	var rtc *RestTesterCluster
-	var upsertB atomic.Bool
-	rtc = newUpsertTestCluster(t, 2, dbLoads.connectToBucket, map[int]*base.LeakyBootstrapConnectionConfig{
-		0: {BeforeWriteMetadataDocument: func(_, key string) {
-			if key != base.SGRegistryKey || !upsertB.CompareAndSwap(true, false) {
-				return
+	for _, failReload := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failReload=%t", failReload), func(t *testing.T) {
+			ctx := base.TestCtx(t)
+			var dbLoads dbLoadHook
+			var rtc *RestTesterCluster
+			var upsertB atomic.Bool
+			rtc = newUpsertTestCluster(t, 2, dbLoads.connectToBucket, map[int]*base.LeakyBootstrapConnectionConfig{
+				0: {BeforeWriteMetadataDocument: func(_, key string) {
+					if key != base.SGRegistryKey || !upsertB.CompareAndSwap(true, false) {
+						return
+					}
+					resp := rtc.Node(1).UpsertDbConfig("db", oldRevExpiryDbConfig(rtc.Node(1), 400))
+					assert.Equal(t, http.StatusCreated, resp.Code, "upsert on node B: %s", resp.Body.String())
+					if failReload {
+						dbLoads.duringNextLoad(func() error { return errors.New("reload failed by test") })
+					}
+				}},
+			})
+			defer rtc.Close(ctx)
+
+			dbLoads.count.Store(0)
+			upsertB.Store(true)
+			resp := rtc.Node(0).UpsertDbConfig("db", sessionCookieDbConfig(rtc.Node(0), "nodeA"))
+			var bucketDbConfig DatabaseConfig
+			if failReload {
+				RequireStatus(t, resp, http.StatusInternalServerError)
+				assert.Contains(t, resp.BodyString(), "reload failed by test")
+				bucketDbConfig = requireBucketDbConfig(rtc.Node(0))
+			} else {
+				RequireStatus(t, resp, http.StatusCreated)
+				bucketDbConfig = requireRunsBucketDbConfig(rtc.Node(0))
 			}
-			resp := rtc.Node(1).UpsertDbConfig("db", oldRevExpiryDbConfig(rtc.Node(1), 400))
-			assert.Equal(t, http.StatusCreated, resp.Code, "upsert on node B: %s", resp.Body.String())
-		}},
-	})
-	defer rtc.Close(ctx)
-
-	dbLoads.count.Store(0)
-	upsertB.Store(true)
-	RequireStatus(t, rtc.Node(0).UpsertDbConfig("db", sessionCookieDbConfig(rtc.Node(0), "nodeA")), http.StatusCreated)
-
-	bucketDbConfig := requireRunsBucketDbConfig(rtc.Node(0))
-	assert.Equal(t, "nodeA", bucketDbConfig.SessionCookieName)
-	assert.Equal(t, uint32(400), *bucketDbConfig.OldRevExpirySeconds)
-	assert.Equal(t, int32(3), dbLoads.count.Load(), "database loads: A before its write, B, and A after its write")
+			assert.Equal(t, "nodeA", bucketDbConfig.SessionCookieName)
+			assert.Equal(t, uint32(400), *bucketDbConfig.OldRevExpirySeconds)
+			assert.Equal(t, int32(3), dbLoads.count.Load(), "database loads: A before its write, B, and A after its write")
+		})
+	}
 }
 
 // TestUpsertRollsBackWhenLoadFails checks that an upsert whose database load fails does not change the config in the
@@ -489,4 +504,22 @@ func TestUpsertAuditStateChangedDuringLoad(t *testing.T) {
 	auditEnabled, _ := bucketDbConfig.IsAuditLoggingEnabled()
 	assert.True(t, auditEnabled)
 	assert.Equal(t, "nodeA", bucketDbConfig.SessionCookieName)
+}
+
+// TestUpsertRollbackKeepsDatabaseWhenConfigReadFails fails every metadata read during an upsert. The rollback cannot
+// tell whether the config still exists, so the node must keep running the database.
+func TestUpsertRollbackKeepsDatabaseWhenConfigReadFails(t *testing.T) {
+	ctx := base.TestCtx(t)
+	faults := &bootstrapFaults{}
+	rtc := newUpsertTestCluster(t, 1, nil, map[int]*base.LeakyBootstrapConnectionConfig{0: faults.leakyConfig()})
+	defer rtc.Close(ctx)
+
+	faults.kvError.Store(true)
+	resp := rtc.Node(0).UpsertDbConfig("db", sessionCookieDbConfig(rtc.Node(0), "nodeA"))
+	faults.kvError.Store(false)
+	RequireStatus(t, resp, http.StatusInternalServerError)
+	assert.Contains(t, resp.BodyString(), "simulated KV error")
+
+	// Check the server context directly, because a request for the database loads it again from the bucket.
+	assert.NotNil(t, rtc.Node(0).ServerContext().GetDatabaseConfig("db"), "node stopped running the database")
 }
