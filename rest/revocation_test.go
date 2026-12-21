@@ -967,8 +967,6 @@ func TestRevocationLimitWithGrantAtSameSequenceAndSkippedSequence(t *testing.T) 
 
 	const username = "user"
 	rt.CreateUser(username, []string{"A"})
-	// With nothing pending behind seq 1, the short MaxWaitPending can't skip it, so this waits until seq 1 is cached.
-	// A skipped seq 1 is dropped when the user doc is updated at seq 3, which leaves it skipped for good.
 	rt.WaitForPendingChanges()
 	a1Version := rt.PutDoc("a1", `{"channels": "A"}`)
 	rt.WaitForPendingChanges()
