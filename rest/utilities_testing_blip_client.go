@@ -2265,6 +2265,10 @@ func (btcc *BlipTesterCollectionClient) addRev(ctx context.Context, docID string
 	// (Inserter::insertRevisionNow sets alreadyExisted, IncomingRev::finish answers noop:true). The
 	// client asked for it, so this is not the changes response being ignored.
 	if doc._alreadyHasIncomingRev(btcc.TB(), opts.incomingHLV) {
+		if opts.replacedVersion != nil {
+			// the replacement is already held, so point the replaced version at the client's latest revision
+			doc._seqsByVersions[*opts.replacedVersion] = doc._latestSeq
+		}
 		base.DebugfCtx(ctx, base.KeySGTest, "Ignoring rev for docID %s: already have version %#v", base.UD(docID), opts.incomingVersion)
 		return true
 	}
