@@ -1314,7 +1314,6 @@ func TestDeferredRevocationDuringTriggeredByResume(t *testing.T) {
 
 	const username = "user"
 	rt.CreateUser(username, []string{"A"})
-	// The caching feed drops a user doc mutation that is already overwritten, so seq 1 must be cached before seq 5.
 	rt.WaitForPendingChanges()
 	_ = rt.PutDoc("a1", `{"channels": "A"}`)
 	_ = rt.PutDoc("b1", `{"channels": "B"}`)
