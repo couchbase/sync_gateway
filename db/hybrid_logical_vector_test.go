@@ -10,6 +10,7 @@ package db
 
 import (
 	"math/rand/v2"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -524,6 +525,14 @@ func TestHLVVersionAheadOfCASCorrection(t *testing.T) {
 	retryCount := db.DbStats.Database().HLVVersionCASRetryCount
 
 	t.Run("within max wait is corrected", func(t *testing.T) {
+		if runtime.GOOS == "darwin" {
+			// The correction sleeps for the gap and expects the wall clock, which stamps the CAS, to move forward as far.
+			//   - macOS fixes small drift by jumping the clock back, which undoes part of that move.
+			//   - Linux slows the clock by a fraction of a percent instead, which loses only microseconds over the sleep.
+			//     It jumps the clock only for large offsets: systemd-timesyncd over 0.4s, chrony over 1s at startup.
+			// This only applies to this release branch: main drives the test clocks from the monotonic clock (CBG-6064).
+			t.Skip("macOS can jump the clock back during the correction sleep")
+		}
 		// SG clock 100ms ahead of the server: the generated version exceeds the CAS, within the wait bound.
 		offset := uint64(100 * time.Millisecond)
 		db.hlc.SetClockForTest(func() uint64 { return uint64(time.Now().UnixNano()) + offset })
