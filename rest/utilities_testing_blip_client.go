@@ -2560,6 +2560,10 @@ func (btcc *BlipTesterCollectionClient) addRev(ctx context.Context, docID string
 	// separate changes batches are sent concurrently, so an older rev can arrive after a newer one.
 	conflictStatus := doc._compareIncomingHLV(btcc.TB(), opts.incomingHLV)
 	if conflictStatus == db.HLVNoConflictRevAlreadyPresent {
+		if opts.replacedVersion != nil {
+			// the replacement is already held, so point the replaced version at the client's latest revision
+			doc._seqsByVersions[*opts.replacedVersion] = doc._latestSeq
+		}
 		base.DebugfCtx(ctx, base.KeySGTest, "Ignoring rev for docID %s: already have version %#v or newer", base.UD(docID), opts.incomingVersion)
 		return true
 	}
