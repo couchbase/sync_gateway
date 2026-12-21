@@ -1821,6 +1821,9 @@ func TestTimestampsDatabaseCompactsUserAccessHistory(t *testing.T) {
 				{Seq: removedA, Timestamp: clockStart.Add(-purgeInterval).Unix()},
 			}})
 			require.Equal(t, removedA, db.TimestampsManager.GetPurgeSequence(ctx))
+			// a later allocation moves the last sequence past the purge sequence
+			_, err := db.sequences.nextSequence(ctx)
+			require.NoError(t, err)
 
 			_, ok = accessHistory()["A"]
 			assert.Equal(t, !enabled, ok, "the revocation of channel A must be compacted only when compaction is enabled")
@@ -1953,6 +1956,60 @@ func TestTimestampsPurgeSequenceBeforeStartIgnoresRolledBackEntries(t *testing.T
 
 // TestTimestampsRollbackWhileRunningKeepsNewRemoval makes sure that a write on a running node does not compact the
 // channel removal that it creates, when the sequence counter rolled back below the entries in the in-memory array.
+// TestTimestampsRollbackWhileRunningKeepsNewUserRevocation makes sure that a user load does not compact a revocation
+// made after the sequence counter rolled back below the purge sequence.
+func TestTimestampsRollbackWhileRunningKeepsNewUserRevocation(t *testing.T) {
+	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
+	db, ctx := setupTimestampsTestDB(t, base.GetTestBucket(t), DatabaseContextOptions{
+		ClientPartitionWindow:          &purgeInterval,
+		EnableChannelHistoryCompaction: true,
+	}, time.Now)
+	defer db.Close(ctx)
+	collection := GetSingleDatabaseCollection(t, db.DatabaseContext)
+	scopeName, collectionName := collection.ScopeName, collection.Name
+	tm := db.TimestampsManager
+	seqKey := db.MetadataKeys.SyncSeqKey()
+
+	// the running node loads an expired entry at the current sequence
+	const rolledBackSeq = 1000
+	db.sequences.releaseUnusedSequences(ctx)
+	currentSeq, err := base.GetCounter(ctx, db.MetadataStore, seqKey)
+	require.NoError(t, err)
+	_, err = db.MetadataStore.Incr(ctx, seqKey, rolledBackSeq-currentSeq, 0, 0)
+	require.NoError(t, err)
+	tm.CreateTSDocForTest(t, ctx, TimestampsSeqArray{Timestamps: []TimestampsSeqPair{
+		{Seq: rolledBackSeq, Timestamp: time.Now().Add(-purgeInterval - time.Hour).Unix()},
+	}})
+	require.NoError(t, tm.addEntry(ctx))
+	require.Equal(t, uint64(rolledBackSeq), tm.GetPurgeSequence(ctx))
+
+	// the counter rolls back while the in-memory array still holds the entry at rolledBackSeq
+	require.NoError(t, db.MetadataStore.SetRaw(ctx, seqKey, 0, nil, []byte("10")))
+	db.sequences.releaseUnusedSequences(ctx)
+
+	const username = "alice"
+	setAdminChannels := func(chans ...string) {
+		_, _, err := db.UpdatePrincipal(ctx, &auth.PrincipalConfig{
+			Name:     new(username),
+			Password: new("password"),
+			CollectionAccess: map[string]map[string]*auth.CollectionAccessConfig{
+				scopeName: {collectionName: {ExplicitChannels_: base.SetFromArray(chans)}},
+			},
+		}, true, true)
+		require.NoError(t, err)
+	}
+	setAdminChannels("A", "B")
+	setAdminChannels("B")
+
+	user, err := db.Authenticator(ctx).GetUser(username)
+	require.NoError(t, err)
+	require.NotNil(t, user)
+	historyA, ok := user.CollectionChannelHistory(scopeName, collectionName)["A"]
+	require.True(t, ok, "the fresh revocation of channel A must stay in the user's channel history")
+	require.Len(t, historyA.Entries, 1)
+	assert.Less(t, historyA.Entries[0].EndSeq, uint64(rolledBackSeq), "precondition: the revocation of A must be below the rolled back entry")
+}
+
 func TestTimestampsRollbackWhileRunningKeepsNewRemoval(t *testing.T) {
 	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
 	db, ctx := setupTimestampsTestDB(t, base.GetTestBucket(t), DatabaseContextOptions{

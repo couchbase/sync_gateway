@@ -1066,7 +1066,16 @@ func (context *DatabaseContext) Authenticator(ctx context.Context) *auth.Authent
 	var purgeSequence func() uint64
 	if context.Options.EnableChannelHistoryCompaction && context.TimestampsManager != nil {
 		purgeSequence = func() uint64 {
-			return context.TimestampsManager.GetPurgeSequence(ctx)
+			purgeSeq := context.TimestampsManager.GetPurgeSequence(ctx)
+			if purgeSeq == 0 {
+				return 0
+			}
+			// a purge sequence at or above the last sequence means that the sequence counter rolled back
+			lastSeq, err := context.LastSequence(ctx)
+			if err != nil || purgeSeq >= lastSeq {
+				return 0
+			}
+			return purgeSeq
 		}
 	}
 
