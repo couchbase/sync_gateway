@@ -89,6 +89,10 @@ type BlipTesterClientOpts struct {
 // defaultBlipTesterClientRevsLimit is the number of revisions sent as history when the client replicates - older revisions are not sent, and may not be stored.
 const defaultBlipTesterClientRevsLimit = 20
 
+// noopProperty marks a rev response for a revision the client already held. Sync Gateway does not read
+// it, but couchbase-lite-core sets it (IncomingRev::finish), so the blip tester matches that.
+const noopProperty = "noop"
+
 // BlipTesterClient is a fully fledged client to emulate CBL behaviour on both push and pull replications through methods on this type.
 type BlipTesterClient struct {
 	BlipTesterClientOpts
@@ -139,7 +143,7 @@ func (btcc *BlipTesterCollectionClient) OneShotChangesSince(ctx context.Context,
 		}
 		btcc.seqLock.Unlock()
 		base.DebugfCtx(ctx, base.KeySGTest, "OneShotChangesSince: since=%d, _seqLast=%d - iterating", since, seqLast)
-		for seq := since; seq <= seqLast; seq++ {
+		for seq := since + 1; seq <= seqLast; seq++ {
 			change, ok := btcc.getProposeChangesForSeq(seq)
 			// filter non-latest entries in cases where we haven't pruned _seqStore
 			if !ok {
@@ -154,7 +158,7 @@ func (btcc *BlipTesterCollectionClient) OneShotChangesSince(ctx context.Context,
 	}
 }
 
-// changesSince returns a channel which will yield proposed versions of changes that are the given since value.
+// changesSince returns a channel which will yield proposed versions of changes newer than the given since value.
 // The channel will be closed when the iteration is finished. In the case of a continuous iteration, the channel will remain open until the context is cancelled.
 func (btcc *BlipTesterCollectionClient) changesSince(ctx context.Context, since clientSeq, continuous bool) chan *proposeChangeBatchEntry {
 	ch := make(chan *proposeChangeBatchEntry)
@@ -195,7 +199,7 @@ type clientDocRev struct {
 	HLV         db.HybridLogicalVector // The full HLV for the revision, populated when mode = HLV
 	body        []byte
 	isDelete    bool
-	pullMessage *blip.Message // rev or norev message associated with this revision is successfully pulled and the response is received and processed by BlipTesterCollectionClient
+	pullMessage *blip.Message // rev message associated with this revision is successfully pulled and the response is received and processed by BlipTesterCollectionClient
 	pushMessage *blip.Message // rev or norev message associated with this revision is successfully pushed to Sync Gateway and a response has been received
 }
 
@@ -313,30 +317,17 @@ func (cd *clientDoc) _getLatestHLVCopy(t testing.TB) db.HybridLogicalVector {
 	return *latestRev.HLV.Copy()
 }
 
-func (cd *clientDoc) _hasConflict(t testing.TB, incomingHLV *db.HybridLogicalVector) bool {
-	// there is no local document
-	if cd == nil {
-		return false
+// _compareIncomingHLV compares the incoming HLV with the latest local revision. It reports HLVNoConflict when
+// there is nothing to compare against: no local doc or a revtree revision.
+func (cd *clientDoc) _compareIncomingHLV(t testing.TB, incomingHLV *db.HybridLogicalVector) db.HLVConflictStatus {
+	if cd == nil || incomingHLV == nil {
+		return db.HLVNoConflict
 	}
 	latestRev := cd._latestRev(t)
 	if latestRev.version.RevTreeID != "" {
-		// currently no conflict detection or resolution for revtree clients.
-		return false
+		return db.HLVNoConflict
 	}
-
-	localHLV := latestRev.HLV
-	incomingCV := incomingHLV.ExtractCurrentVersionFromHLV()
-
-	conflictStatus := db.IsInConflict(t.Context(), &localHLV, incomingHLV)
-	switch conflictStatus {
-	case db.HLVNoConflict:
-		return false
-	case db.HLVConflict:
-		return true
-	case db.HLVNoConflictRevAlreadyPresent:
-		require.FailNow(t, fmt.Sprintf("incoming CV %#+v has lower version than the local revision %#+v - this should've been filtered via changes response before ending up as a rev. blip tester would reply that to Sync Gateway that it doesn't need this revision", incomingCV, localHLV))
-	}
-	return false
+	return db.IsInConflict(t.Context(), &latestRev.HLV, incomingHLV)
 }
 
 func (btcc *BlipTesterCollectionClient) _resolveConflict(incomingHLV *db.HybridLogicalVector, incomingBody []byte, localDoc *clientDocRev) (body []byte, hlv db.HybridLogicalVector) {
@@ -500,7 +491,7 @@ func (btr *BlipTesterReplicator) initHandlers(ctx context.Context, btc *BlipTest
 
 	btr.bt.blipContext.DefaultHandler = btr.defaultHandler()
 	handlers := map[string]func(*blip.Message){
-		db.MessageNoRev:           btr.handleNoRev(ctx, btc),
+		db.MessageNoRev:           btr.handleNoRev(),
 		db.MessageGetAttachment:   btr.handleGetAttachment(btc),
 		db.MessageRev:             btr.handleRev(ctx, btc),
 		db.MessageProposeChanges:  btr.handleProposeChanges(btc),
@@ -648,7 +639,6 @@ func (btr *BlipTesterReplicator) handleRev(ctx context.Context, btc *BlipTesterC
 		btcc := btc.getCollectionClientFromMessage(msg)
 
 		docID := msg.Properties[db.RevMessageID]
-		revID := msg.Properties[db.RevMessageRev]
 		deltaSrc := msg.Properties[db.RevMessageDeltaSrc]
 		replacedRev := msg.Properties[db.RevMessageReplacedRev]
 
@@ -672,14 +662,17 @@ func (btr *BlipTesterReplicator) handleRev(ctx context.Context, btc *BlipTesterC
 					require.NoError(btr.TB(), err, "error parsing version %q: %v", replacedRev, err)
 					replacedVersion = &DocVersion{CV: v}
 				} else {
-					replacedVersion = &DocVersion{RevTreeID: revID}
+					replacedVersion = &DocVersion{RevTreeID: replacedRev}
 				}
 				rev.replacedVersion = replacedVersion
 			}
-			btcc.addRev(ctx, docID, rev)
+			alreadyExisted := btcc.addRev(ctx, docID, rev)
 
 			if !msg.NoReply() {
 				response := msg.Response()
+				if alreadyExisted {
+					response.Properties[noopProperty] = "true"
+				}
 				response.SetBody([]byte(`[]`))
 			}
 			return
@@ -844,10 +837,13 @@ func (btr *BlipTesterReplicator) handleRev(ctx context.Context, btc *BlipTesterC
 			}
 			rev.replacedVersion = replacedVersion
 		}
-		btcc.addRev(ctx, docID, rev)
+		alreadyExisted := btcc.addRev(ctx, docID, rev)
 
 		if !msg.NoReply() {
 			response := msg.Response()
+			if alreadyExisted {
+				response.Properties[noopProperty] = "true"
+			}
 			response.SetBody([]byte(`[]`))
 		}
 	}
@@ -870,29 +866,10 @@ func (btr *BlipTesterReplicator) handleGetAttachment(btc *BlipTesterClient) func
 
 }
 
-// handleNoRev handles noRev messages on the blip tester client
-func (btr *BlipTesterReplicator) handleNoRev(ctx context.Context, btc *BlipTesterClient) func(msg *blip.Message) {
-	return func(msg *blip.Message) {
-		btcc := btc.getCollectionClientFromMessage(msg)
-
-		docID := msg.Properties[db.NorevMessageId]
-		revID := msg.Properties[db.NorevMessageRev]
-		incomingVersion := DocVersion{}
-
-		incomingHLV := &db.HybridLogicalVector{}
-		if btc.UseHLV() {
-			incomingHLV, incomingVersion = btc.getVersionsFromRevMessage(msg)
-		} else {
-			incomingVersion.RevTreeID = revID
-		}
-
-		btcc.addRev(ctx, docID, revOptions{
-			incomingVersion: incomingVersion,
-			incomingHLV:     incomingHLV,
-			msg:             msg,
-		})
-	}
-
+// handleNoRev handles norev messages on the blip tester client. Like couchbase-lite-core, it stores nothing:
+// tests find norevs with WaitForPullNoRevMessage, which reads the message log.
+func (btr *BlipTesterReplicator) handleNoRev() func(msg *blip.Message) {
+	return func(*blip.Message) {}
 }
 
 // defaultHandler is the default handler for the blip tester client, this will fail the test harness
@@ -2034,6 +2011,45 @@ func (btcc *BlipTesterCollectionClient) WaitForPullRevMessage(docID string, vers
 	return msg
 }
 
+// WaitForPullNoRevMessage will return the norev message received by the client for the given docID/version as
+// part of a pull replication. This includes norevs that were bodyless and therefore not applied to the client's
+// local document - every message received by the replication is stored regardless of how (or whether) it was
+// subsequently applied to client state.
+// If the message is not found after 10 seconds, the test will fail.
+func (btcc *BlipTesterCollectionClient) WaitForPullNoRevMessage(docID string, version DocVersion) *blip.Message {
+	btcc.TB().Helper()
+	var msg *blip.Message
+	var lookupVersion DocVersion
+	if btcc.UseHLV() && !version.CV.IsEmpty() {
+		lookupVersion = DocVersion{CV: version.CV}
+	} else {
+		lookupVersion = DocVersion{RevTreeID: version.RevTreeID}
+	}
+	require.EventuallyWithT(btcc.TB(), func(c *assert.CollectT) {
+		var matches []*blip.Message
+		for _, m := range btcc.parent.pullReplication.GetMessages() {
+			if m.Profile() != db.MessageNoRev || m.Properties[db.NorevMessageId] != docID {
+				continue
+			}
+			var incomingVersion DocVersion
+			if btcc.UseHLV() {
+				_, incomingVersion = btcc.parent.getVersionsFromRevMessage(m)
+			} else {
+				incomingVersion = DocVersion{RevTreeID: m.Properties[db.NorevMessageRev]}
+			}
+			if incomingVersion == lookupVersion {
+				matches = append(matches, m)
+			}
+		}
+		if !assert.NotEmpty(c, matches, "norev message not found for docID %q version %v in pull replication messages", docID, version) {
+			return
+		}
+		require.Len(btcc.TB(), matches, 1, "expected exactly one norev message for docID %q version %v, got %d", docID, version, len(matches))
+		msg = matches[0]
+	}, 10*time.Second, 5*time.Millisecond, "BlipTesterClient timed out waiting for pull norev message")
+	return msg
+}
+
 // GetPullRevMessage returns the last successful rev message that wrote the given docID/DocVersion on the client.
 func (btcc *BlipTesterCollectionClient) GetPullRevMessage(docID string, version DocVersion) (msg *blip.Message, found bool) {
 	btcc.seqLock.RLock()
@@ -2082,6 +2098,15 @@ func (btcRunner *BlipTestClientRunner) WaitForDoc(clientID uint32, docID string)
 // WaitForPullRevMessage blocks until the given doc ID and rev ID has been stored by the client as part of a pull replication and returns the message when found. If document is not found after 10 seconds, test will fail.
 func (btcRunner *BlipTestClientRunner) WaitForPullRevMessage(clientID uint32, docID string, version DocVersion) *blip.Message {
 	return btcRunner.SingleCollection(clientID).WaitForPullRevMessage(docID, version)
+}
+
+// WaitForPullNoRevMessage blocks until a norev message for the given doc ID and version has been received by the
+// client as part of a pull replication and returns the message when found, even if the norev was ignored to avoid
+// clobbering a known-good revision. If not found after 10 seconds, test will fail.
+func (btcRunner *BlipTestClientRunner) WaitForPullNoRevMessage(clientID uint32, docID string, version DocVersion) *blip.Message {
+	btcc := btcRunner.SingleCollection(clientID)
+	btcc.TB().Helper()
+	return btcc.WaitForPullNoRevMessage(docID, version)
 }
 
 // WaitForPushRevMessage blocks until the given doc ID and rev ID has been stored by the client as part of a push replication and returns the message when found. If document is not found after 10 seconds, test will fail.
@@ -2212,18 +2237,28 @@ type revOptions struct {
 	incomingHLV               *db.HybridLogicalVector // the incoming hlv for the revision. This is nil if revtrees are used and non nil if HLVs are used.
 }
 
-// addRev adds a revision for a specific document.
-func (btcc *BlipTesterCollectionClient) addRev(ctx context.Context, docID string, opts revOptions) {
+// addRev adds a revision for a specific document. It returns true when the client already held the incoming
+// revision or a newer one, so the rev is answered as a no-op.
+func (btcc *BlipTesterCollectionClient) addRev(ctx context.Context, docID string, opts revOptions) (alreadyExisted bool) {
 	btcc.seqLock.Lock()
 	defer btcc.seqLock.Unlock()
-	newClientSeq := btcc._nextSequence()
 
 	newBody := opts.body
 	newVersion := opts.incomingVersion
 	doc, hasLocalDoc := btcc._getClientDoc(docID)
+	// Like couchbase-lite-core, a revision the client holds, or one older than its latest, is a no-op: revs for
+	// separate changes batches are sent concurrently, so an older rev can arrive after a newer one.
+	conflictStatus := doc._compareIncomingHLV(btcc.TB(), opts.incomingHLV)
+	if conflictStatus == db.HLVNoConflictRevAlreadyPresent {
+		if opts.replacedVersion != nil {
+			// the replacement is already held, so point the replaced version at the client's latest revision
+			doc._seqsByVersions[*opts.replacedVersion] = doc._latestSeq
+		}
+		base.DebugfCtx(ctx, base.KeySGTest, "Ignoring rev for docID %s: already have version %#v or newer", base.UD(docID), opts.incomingVersion)
+		return true
+	}
 	updatedHLV := doc._getLatestHLVCopy(btcc.TB())
-	require.NotNil(btcc.TB(), updatedHLV, "updatedHLV should not be nil for docID %q", docID)
-	if doc._hasConflict(btcc.TB(), opts.incomingHLV) {
+	if conflictStatus == db.HLVConflict {
 		newBody, updatedHLV = btcc._resolveConflict(opts.incomingHLV, opts.body, doc._latestRev(btcc.TB()))
 		base.DebugfCtx(ctx, base.KeySGTest, "Resolved conflict for docID %q, incomingHLV:%#v, existingHLV:%#v, updatedHLV:%#v", docID, opts.incomingHLV, doc._latestRev(btcc.TB()).HLV, updatedHLV)
 	} else {
@@ -2234,6 +2269,9 @@ func (btcc *BlipTesterCollectionClient) addRev(ctx context.Context, docID string
 		}
 	}
 	newVersion.CV = *updatedHLV.ExtractCurrentVersionFromHLV()
+	// allocated only now that the revision is stored: a sequence with no document behind it makes the
+	// push changes feed iterate instead of waiting for real work
+	newClientSeq := btcc._nextSequence()
 	// ConflictResolver is currently on BlipTesterClient, but might be per replication in the future.
 	docRev := clientDocRev{
 		clientSeq:   newClientSeq,
@@ -2246,13 +2284,15 @@ func (btcc *BlipTesterCollectionClient) addRev(ctx context.Context, docID string
 
 	if !hasLocalDoc {
 		doc = newClientDocument(docID, newClientSeq, &docRev)
+		btcc._seqStore[newClientSeq] = doc
+		btcc._seqFromDocID[docID] = newClientSeq
 	} else {
 		// remove existing entry and replace with new seq
 		delete(btcc._seqStore, doc._latestSeq)
 		doc._addNewRev(docRev)
+		btcc._seqStore[newClientSeq] = doc
+		btcc._seqFromDocID[docID] = newClientSeq
 	}
-	btcc._seqStore[newClientSeq] = doc
-	btcc._seqFromDocID[docID] = newClientSeq
 
 	if opts.replacedVersion != nil {
 		// store the new sequence for a replaced rev for tests waiting for this specific rev
@@ -2265,6 +2305,7 @@ func (btcc *BlipTesterCollectionClient) addRev(ctx context.Context, docID string
 	if newVersion != opts.incomingVersion {
 		btcc._seqCond.Broadcast()
 	}
+	return false
 }
 
 // getAllRevisions returns all revisions for a given docID
