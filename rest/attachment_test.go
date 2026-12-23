@@ -2848,6 +2848,12 @@ func TestAttachmentMigrationToGlobalXattrOnUpdate(t *testing.T) {
 	ds := rt.GetSingleDataStore()
 	collection, ctx := rt.GetSingleTestDatabaseCollectionWithUser()
 
+	// The migration that runs on database startup must not race with the update of the document below.
+	// Rosmar does not run this migration.
+	if !base.UnitTestUrlIsWalrus() {
+		db.RequireBackgroundManagerState(t, ctx, rt.GetDatabase().AttachmentMigrationManager, db.BackgroundProcessStateCompleted)
+	}
+
 	docID := "baa"
 
 	body := `{"test":"doc","_attachments":{"camera.txt":{"data":"Q2Fub24gRU9TIDVEIE1hcmsgSVY="}}}`
