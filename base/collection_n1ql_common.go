@@ -359,17 +359,15 @@ func queryIndexesMeta(ctx context.Context, store N1QLStore, condition string) (m
 	} else if err != nil {
 		return nil, err
 	}
-	defer func() {
-		err := results.Close(ctx)
-		if err != nil {
-			WarnfCtx(ctx, "Error closing results from GetIndexesMeta: %v", err)
-		}
-	}()
 
 	indexes := make(map[string]IndexMeta)
 	var meta IndexMeta
 	for results.Next(ctx, &meta) {
 		indexes[meta.Name] = meta
+	}
+	// Next also returns false if the stream fails, and only Close reports that error.
+	if err := results.Close(ctx); err != nil {
+		return nil, fmt.Errorf("error reading index metadata: %w", err)
 	}
 	return indexes, nil
 }
