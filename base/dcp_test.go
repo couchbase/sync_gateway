@@ -827,6 +827,7 @@ func TestStartShardedDCPFeedCleanupOnError(t *testing.T) {
 		require.Nil(t, cbgtContext)
 		_, found := cbgtGlobals.getDBCredentials(bucket.GetName(), dbName)
 		require.False(t, found)
+		require.NotContains(t, CbgtNodeUUIDs(t, cfg), "node-"+dbName)
 	})
 
 	t.Run("registerHeartbeatListener error", func(t *testing.T) {
@@ -840,6 +841,7 @@ func TestStartShardedDCPFeedCleanupOnError(t *testing.T) {
 		require.Nil(t, cbgtContext)
 		_, found := cbgtGlobals.getDBCredentials(bucket.GetName(), dbName)
 		require.False(t, found)
+		require.NotContains(t, CbgtNodeUUIDs(t, cfg), "node-"+dbName)
 	})
 }
 

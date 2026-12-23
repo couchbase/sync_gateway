@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/couchbase/cbgt"
 	sgbucket "github.com/couchbase/sg-bucket"
 	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
@@ -832,6 +833,17 @@ func TestRequiresGocbDCPClient(t testing.TB) {
 // CbgtDestKeyRegistered returns true if a running cbgt manager was started for destKey.
 func CbgtDestKeyRegistered(_ testing.TB, destKey string) bool {
 	return cbgtGlobals.hasDestKey(destKey)
+}
+
+// CbgtNodeUUIDs returns the UUIDs of the nodes in the cbgt NODE_DEFS_KNOWN of cfg.
+func CbgtNodeUUIDs(t testing.TB, cfg cbgt.Cfg) []string {
+	nodes, err := ListCbgtNodes(TestCtx(t), cfg)
+	require.NoError(t, err)
+	uuids := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		uuids = append(uuids, node.UUID)
+	}
+	return uuids
 }
 
 // TestRequiresCbgt will skip the current test if not using EE, or if using rosmar.

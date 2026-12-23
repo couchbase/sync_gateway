@@ -635,9 +635,30 @@ func getMinNodeVersion(cfg cbgt.Cfg) (*ComparableBuildVersion, error) {
 	return minVersion, nil
 }
 
-// Stop unregisters the listener from the heartbeater, and stops it and associated handlers.
+// Stop shuts down this node's part of the sharded DCP feed. The steps must run in this order:
+//  1. Remove the manager from cbgtGlobals.
+//     - While the pindexes close, the janitor can restart a feed. The restart looks up the manager's credentials
+//     and dest factory in cbgtGlobals. With the manager removed, the lookup fails and no new feed or dest starts.
+//     - The database's bucket can close before the pindexes finish closing. The callbacks must not use a closed bucket.
+//  2. Cancel the event handlers.
+//     - Each feed that closes in step 5 reports an EOF. Without the cancel, OnFeedError asks the manager to
+//     reconnect the feed.
+//  3. Stop the heartbeat listener.
+//     - The listener registers this node again when the node is missing from the cfg. If it still ran at step 7,
+//     it would undo the unregister.
+//  4. Stop the dests.
+//     - A stopped dest keeps the janitor from restarting a feed that fails to start. Each restart queues more
+//     janitor work, and ClosePIndex in step 5 waits behind that work.
+//  5. Close the pindexes.
+//     - This stops their feeds.
+//  6. Stop the manager.
+//     - ClosePIndex in step 5 is a request to the manager's janitor, and the janitor stops with the manager.
+//  7. Unregister this node from the cfg.
+//     - Other nodes then take over this node's partitions at once, instead of after its heartbeat expires.
+//     - This follows step 5, so that a partition never runs on this node and another node at the same time.
+//  8. Close the stats clients.
+//     - The feeds use them, and step 5 stopped the feeds.
 func (c *CbgtContext) Stop(ctx context.Context) {
-	// Unregister first, since closing pindexes can outlast the database's bucket and callbacks must not find it.
 	cbgtGlobals.unregisterManager(c.Manager)
 
 	if c.eventHandlers != nil {
@@ -649,10 +670,7 @@ func (c *CbgtContext) Stop(ctx context.Context) {
 		c.heartbeatListener.Stop()
 	}
 
-	// Close open PIndexes before stopping the manager.
 	_, pindexes := c.Manager.CurrentMaps()
-	// A feed that fails to start requeues janitor work, which can starve ClosePIndex, so stop the dests first to keep
-	// the janitor from restarting their feeds.
 	for _, pIndex := range pindexes {
 		if dest, ok := pIndex.Dest.(SGDest); ok {
 			dest.Stop()
@@ -664,8 +682,12 @@ func (c *CbgtContext) Stop(ctx context.Context) {
 			DebugfCtx(ctx, KeyDCP, "Error closing pindex: %v", err)
 		}
 	}
-	// ClosePIndex calls are synchronous, so can stop manager once they've completed
 	c.Manager.Stop()
+
+	if err := cbgt.UnregisterNodes(c.Cfg, c.Manager.Version(), []string{c.Manager.UUID()}); err != nil {
+		WarnfCtx(ctx, "Failed to unregister cbgt node %s on stop, it is removed once its heartbeat expires: %v", MD(c.Manager.UUID()), err)
+	}
+
 	// CloseStatsClients closes the memcached connection cbgt uses for stats calls (highseqno, etc).  sourceName and
 	// sourceUUID are bucketName/bucket UUID in our usage.  cbgt has a single global stats connection per bucket,
 	// but does a refcount check before closing, so handles the case of multiple SG databases targeting the same bucket.
