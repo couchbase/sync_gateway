@@ -967,6 +967,7 @@ func TestRevocationLimitWithGrantAtSameSequenceAndSkippedSequence(t *testing.T) 
 
 	const username = "user"
 	rt.CreateUser(username, []string{"A"})
+	rt.WaitForPendingChanges()
 	a1Version := rt.PutDoc("a1", `{"channels": "A"}`)
 	rt.WaitForPendingChanges()
 	require.Equal(t, "2", rt.GetChanges("/{{.keyspace}}/_changes?revocations=true", username).Last_Seq.String())
