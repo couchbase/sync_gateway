@@ -1314,6 +1314,7 @@ func TestDeferredRevocationDuringTriggeredByResume(t *testing.T) {
 
 	const username = "user"
 	rt.CreateUser(username, []string{"A"})
+	rt.WaitForPendingChanges()
 	_ = rt.PutDoc("a1", `{"channels": "A"}`)
 	_ = rt.PutDoc("b1", `{"channels": "B"}`)
 	_ = rt.PutDoc("b2", `{"channels": "B"}`)
