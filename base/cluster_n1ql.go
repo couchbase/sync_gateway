@@ -217,24 +217,8 @@ func (cl *ClusterOnlyN1QLStore) runQuery(statement string, n1qlOptions *gocb.Que
 	return queryResults, err
 }
 
-func (cl *ClusterOnlyN1QLStore) indexManager(scopeName, collectionName string) *indexManager {
-	return &indexManager{
-		cluster:        cl.cluster.QueryIndexes(),
-		bucketName:     cl.bucketName,
-		scopeName:      scopeName,
-		collectionName: collectionName,
-	}
-}
-
 func (cl *ClusterOnlyN1QLStore) WaitForIndexesOnline(ctx context.Context, indexNames []string, option WaitForIndexesOnlineOption) error {
-	// CBS omits _system scope indexes from system:indexes (used by the gocb CollectionQueryIndexManager
-	// backing indexManager.GetAllIndexes), so for system-scope collections we must use
-	// WaitForSystemCollectionIndexesOnline which queries system:all_indexes instead.
-	if cl.scopeName == SystemScope {
-		return WaitForSystemCollectionIndexesOnline(ctx, cl, cl.scopeName, cl.collectionName, indexNames, option)
-	}
-	keyspace := strings.Join([]string{cl.bucketName, cl.scopeName, cl.collectionName}, ".")
-	return WaitForIndexesOnline(ctx, keyspace, cl.indexManager(cl.scopeName, cl.collectionName), indexNames, option)
+	return WaitForIndexesOnline(ctx, cl, indexNames, option)
 }
 
 func (cl *ClusterOnlyN1QLStore) GetIndexMeta(ctx context.Context, indexName string) (exists bool, meta *IndexMeta, err error) {
@@ -253,12 +237,8 @@ func (cl *ClusterOnlyN1QLStore) EscapedKeyspace() string {
 	return fmt.Sprintf("`%s`.`%s`.`%s`", cl.bucketName, cl.scopeName, cl.collectionName)
 }
 
-func (cl *ClusterOnlyN1QLStore) GetIndexes() (indexes []string, err error) {
-	if cl.supportsCollections {
-		return GetAllIndexes(cl.indexManager(cl.scopeName, cl.collectionName))
-	} else {
-		return GetAllIndexes(cl.indexManager("", ""))
-	}
+func (cl *ClusterOnlyN1QLStore) GetIndexes(ctx context.Context) (indexes []string, err error) {
+	return getIndexNames(ctx, cl)
 }
 
 // waitUntilQueryServiceReady will wait for the specified duration until the query service is available.

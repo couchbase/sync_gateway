@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,7 +77,7 @@ type N1QLStore interface {
 	executeStatement(statement string) error
 
 	// getIndexes retrieves all index names, used by test harness
-	GetIndexes() (indexes []string, err error)
+	GetIndexes(ctx context.Context) (indexes []string, err error)
 
 	// waitUntilQueryServiceReady waits until the query service is ready to accept requests
 	waitUntilQueryServiceReady(timeout time.Duration) error
@@ -100,28 +101,6 @@ func ExplainQuery(ctx context.Context, store N1QLStore, statement string, params
 
 	unmarshalErr := JSONUnmarshal(firstRow, &plan)
 	return plan, unmarshalErr
-}
-
-type indexManager struct {
-	cluster        *gocb.QueryIndexManager
-	collection     *gocb.CollectionQueryIndexManager
-	bucketName     string
-	scopeName      string
-	collectionName string
-}
-
-func (im *indexManager) GetAllIndexes() ([]gocb.QueryIndex, error) {
-	opts := &gocb.GetAllQueryIndexesOptions{}
-
-	if im.collection != nil {
-		return im.collection.GetAllIndexes(opts)
-	}
-	// ScopeName and CollectionName options are deprecated (and skipped for staticcheck) as of gocb v2.7.0
-	// (GOCBC-1391). When these run on more than a single collection (CBG-3026) this should be replaced with
-	// a N1QL query rather than a gocb call.
-	opts.ScopeName = im.scopeName           // nolint:staticcheck
-	opts.CollectionName = im.collectionName // nolint:staticcheck
-	return im.cluster.GetAllIndexes(im.bucketName, opts)
 }
 
 // CreateIndex issues a CREATE INDEX query in the N1QLStore keyspace, using the form:
@@ -337,12 +316,42 @@ func GetIndexesMeta(ctx context.Context, store N1QLStore, indexNames []string) (
 	for _, indexName := range indexNames {
 		whereIndexes = append(whereIndexes, strconv.Quote(indexName))
 	}
-	statement := fmt.Sprintf("SELECT name,state FROM system:indexes WHERE indexes.name IN [%s] AND indexes.keyspace_id = '%s'", strings.Join(whereIndexes, ","), store.IndexMetaKeyspaceID())
+	return queryIndexesMeta(ctx, store, fmt.Sprintf("indexes.name IN [%s]", strings.Join(whereIndexes, ",")))
+}
+
+// getIndexNames returns the names of all indexes in the N1QLStore keyspace, in no particular order.
+func getIndexNames(ctx context.Context, store N1QLStore) ([]string, error) {
+	allIndexes, err := queryIndexesMeta(ctx, store, "")
+	if err != nil {
+		return nil, err
+	}
+	return slices.Collect(maps.Keys(allIndexes)), nil
+}
+
+// queryIndexesMeta returns the status of the GSI indexes in the N1QLStore keyspace, keyed by index name. If condition is not
+// empty, only the indexes that match this N1QL condition are returned.
+func queryIndexesMeta(ctx context.Context, store N1QLStore, condition string) (map[string]IndexMeta, error) {
+	table := "system:indexes"
+	if store.ScopeName() == SystemScope {
+		// CBS omits indexes in the _system scope from system:indexes
+		table = "system:all_indexes"
+	}
+	statement := fmt.Sprintf("SELECT name,state FROM %s AS indexes WHERE indexes.`using` = 'gsi' AND indexes.keyspace_id = '%s'", table, store.IndexMetaKeyspaceID())
 	if store.IndexMetaBucketID() != "" {
 		statement += fmt.Sprintf(" AND indexes.bucket_id = '%s'", store.IndexMetaBucketID())
+	} else {
+		// Exclude a collection with the same name as the bucket. For a bucket named travel:
+		//
+		//	collection        | bucket_id | scope_id | keyspace_id
+		//	_default._default | MISSING   | MISSING  | travel
+		//	_default.travel   | travel    | _default | travel
+		statement += " AND indexes.bucket_id IS MISSING"
 	}
 	if store.IndexMetaScopeID() != "" {
 		statement += fmt.Sprintf(" AND indexes.scope_id = '%s'", store.IndexMetaScopeID())
+	}
+	if condition != "" {
+		statement += " AND " + condition
 	}
 	results, err := store.executeQuery(statement)
 	if store.IsErrNoResults(err) {
@@ -598,7 +607,7 @@ func IndexMetaKeyspaceID(bucketName, scopeName, collectionName string) string {
 }
 
 // WaitForIndexesOnline takes set of indexes and watches them till they're online.
-func WaitForIndexesOnline(ctx context.Context, keyspace string, mgr *indexManager, indexNames []string, waitOption WaitForIndexesOnlineOption) error {
+func WaitForIndexesOnline(ctx context.Context, store N1QLStore, indexNames []string, waitOption WaitForIndexesOnlineOption) error {
 	var retrySleeper RetrySleeper
 	initialWaitTime := 100
 	maxSleepTime := 5000
@@ -617,18 +626,16 @@ func WaitForIndexesOnline(ctx context.Context, keyspace string, mgr *indexManage
 
 	err, _ := RetryLoop(ctx, "WaitForIndexesOnline", func() (shouldRetry bool, err error, _ any) {
 		watchedOnlineIndexCount := 0
-		currIndexes, err := mgr.GetAllIndexes()
+		currIndexes, err := GetIndexesMeta(ctx, store, indexNames)
 		if err != nil {
-			WarnfCtx(ctx, "Error getting state of indexes on %s, will retry if allowed: %v", MD(keyspace), err)
+			WarnfCtx(ctx, "Error getting state of indexes on %s, will retry if allowed: %v", MD(store.EscapedKeyspace()), err)
 			return true, err, nil
 		}
 		// check each of the current indexes state, add to map once finished to make sure each index online is only being logged once
-		for i := range currIndexes {
-			name := currIndexes[i].Name
-			// use slices.Contains since the number of indexes is expected to be small
-			if currIndexes[i].State == IndexStateOnline && slices.Contains(indexNames, name) {
+		for name, meta := range currIndexes {
+			if meta.State == IndexStateOnline {
 				if !onlineIndexes[name] {
-					InfofCtx(ctx, KeyAll, "Index %s is online", MD(name))
+					InfofCtx(ctx, KeyAll, "Index %s on %s is online", MD(name), MD(store.EscapedKeyspace()))
 					onlineIndexes[name] = true
 				}
 			}
@@ -646,120 +653,8 @@ func WaitForIndexesOnline(ctx context.Context, keyspace string, mgr *indexManage
 		if watchedOnlineIndexCount == len(indexNames) {
 			return false, nil, nil
 		}
-		DebugfCtx(ctx, KeyAll, "Indexes %s not ready - retrying...", strings.Join(offlineIndexes, ", "))
+		DebugfCtx(ctx, KeyAll, "Indexes %s on %s not ready - retrying...", strings.Join(offlineIndexes, ", "), MD(store.EscapedKeyspace()))
 		return true, nil, nil
 	}, retrySleeper)
 	return err
-}
-
-// GetSystemCollectionIndexesMeta queries system:all_indexes (which, unlike system:indexes, includes
-// indexes on system-scope collections such as _system._mobile) and returns state metadata for the
-// named indexes.  bucketName, scopeName, and collectionName identify the target keyspace.
-func GetSystemCollectionIndexesMeta(ctx context.Context, store N1QLStore, scopeName, collectionName string, indexNames []string) (map[string]IndexMeta, error) {
-	if len(indexNames) == 0 {
-		return nil, fmt.Errorf("must specify at least one index name")
-	}
-
-	quotedNames := make([]string, 0, len(indexNames))
-	for _, name := range indexNames {
-		quotedNames = append(quotedNames, strconv.Quote(name))
-	}
-
-	// bucket_id, scope_id, and keyspace_id are trusted internal values originating from the
-	// CBS cluster topology (not user input), so direct interpolation is safe here.
-	// Index names are escaped via strconv.Quote above.
-	statement := fmt.Sprintf(
-		"SELECT name, state FROM system:all_indexes WHERE bucket_id = '%s' AND scope_id = '%s' AND keyspace_id = '%s' AND name IN [%s]",
-		store.BucketName(),
-		scopeName,
-		collectionName,
-		strings.Join(quotedNames, ","),
-	)
-
-	results, err := store.executeQuery(statement)
-	if store.IsErrNoResults(err) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if closeErr := results.Close(ctx); closeErr != nil {
-			WarnfCtx(ctx, "Error closing results from GetSystemCollectionIndexesMeta: %v", closeErr)
-		}
-	}()
-
-	indexes := make(map[string]IndexMeta)
-	var meta IndexMeta
-	for results.Next(ctx, &meta) {
-		indexes[meta.Name] = meta
-	}
-	return indexes, nil
-}
-
-// WaitForSystemCollectionIndexesOnline waits for the named indexes to come online on a
-// system-scope collection (e.g. _system._mobile).  CBS omits system-scope indexes from
-// system:indexes, so this function queries system:all_indexes instead.  store is used only
-// to run the query; scopeName and collectionName identify the target keyspace within the
-// store's bucket.
-func WaitForSystemCollectionIndexesOnline(ctx context.Context, store N1QLStore, scopeName, collectionName string, indexNames []string, waitOption WaitForIndexesOnlineOption) error {
-	var retrySleeper RetrySleeper
-	initialWaitTime := 100
-	maxSleepTime := 5000
-	switch waitOption {
-	case WaitForIndexesDefault:
-		retrySleeper = CreateMaxDoublingSleeperFunc(180, initialWaitTime, maxSleepTime)
-	case WaitForIndexesFailfast:
-		retrySleeper = CreateFastFailRetrySleeperFunc()
-	case WaitForIndexesInfinite:
-		retrySleeper = CreateIndefiniteMaxDoublingSleeperFunc(initialWaitTime, maxSleepTime)
-	default:
-		return fmt.Errorf("invalid WaitForIndexesOnlineOption: %d", waitOption)
-	}
-
-	onlineIndexes := make(map[string]bool)
-	keyspace := strings.Join([]string{store.BucketName(), scopeName, collectionName}, ".")
-
-	err, _ := RetryLoop(ctx, "WaitForSystemCollectionIndexesOnline", func() (shouldRetry bool, err error, _ any) {
-		watchedOnlineIndexCount := 0
-		currIndexes, err := GetSystemCollectionIndexesMeta(ctx, store, scopeName, collectionName, indexNames)
-		if err != nil {
-			WarnfCtx(ctx, "Error getting state of indexes on %s, will retry if allowed: %v", MD(keyspace), err)
-			return true, err, nil
-		}
-		for _, idx := range currIndexes {
-			if idx.State == IndexStateOnline {
-				if !onlineIndexes[idx.Name] {
-					InfofCtx(ctx, KeyAll, "Index %s on %s is online", MD(idx.Name), MD(keyspace))
-					onlineIndexes[idx.Name] = true
-				}
-			}
-		}
-		var offlineIndexes []string
-		for _, name := range indexNames {
-			if onlineIndexes[name] {
-				watchedOnlineIndexCount++
-			} else {
-				offlineIndexes = append(offlineIndexes, name)
-			}
-		}
-		if watchedOnlineIndexCount == len(indexNames) {
-			return false, nil, nil
-		}
-		DebugfCtx(ctx, KeyAll, "Indexes %s on %s not ready - retrying...", strings.Join(offlineIndexes, ", "), MD(keyspace))
-		return true, nil, nil
-	}, retrySleeper)
-	return err
-}
-
-func GetAllIndexes(mgr *indexManager) (indexes []string, err error) {
-	indexes = []string{}
-	indexInfo, err := mgr.GetAllIndexes()
-	if err != nil {
-		return indexes, err
-	}
-
-	for _, indexInfo := range indexInfo {
-		indexes = append(indexes, indexInfo.Name)
-	}
-	return indexes, nil
 }

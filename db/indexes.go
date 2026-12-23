@@ -380,16 +380,7 @@ func InitializeIndexes(ctx context.Context, n1QLStore base.N1QLStore, options In
 		return nil
 	}
 
-	var (
-		indexesMeta map[string]base.IndexMeta
-		err         error
-	)
-	// TODO: Could probably always route through `GetSystemCollectionIndexesMeta` but will defer for post-4.1 cleanup?
-	if base.IsMobileSystemCollection(n1QLStore) {
-		indexesMeta, err = base.GetSystemCollectionIndexesMeta(ctx, n1QLStore, n1QLStore.ScopeName(), n1QLStore.CollectionName(), requiredIndexes.FullIndexNames())
-	} else {
-		indexesMeta, err = base.GetIndexesMeta(ctx, n1QLStore, requiredIndexes.FullIndexNames())
-	}
+	indexesMeta, err := base.GetIndexesMeta(ctx, n1QLStore, requiredIndexes.FullIndexNames())
 	if err != nil {
 		base.WarnfCtx(ctx, "Error getting indexes meta: %v - continuing to create", err)
 	}
@@ -542,7 +533,7 @@ func RemoveUnusedIndexes(ctx context.Context, bucket base.Bucket, inUseIndexes C
 			errs = errs.Append(base.RedactErrorf("datastore %s(%T) is not a N1QLStore", base.MD(dsName), dataStore))
 			continue
 		}
-		allIndexes, err := n1qlStore.GetIndexes()
+		allIndexes, err := n1qlStore.GetIndexes(ctx)
 		if err != nil {
 			errs = errs.Append(base.RedactErrorf("failed to get indexes for datastore %s: %w", base.MD(dsName), err))
 			continue

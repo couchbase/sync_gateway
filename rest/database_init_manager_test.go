@@ -183,7 +183,6 @@ func TestDatabaseInitCollectionsForMetadataStoreMode(t *testing.T) {
 			// Drop the indexes created by the bucket pool, so the indexes found in the bucket afterwards
 			// are only the ones this database's initialization built.
 			base.DropAllBucketIndexes(t, tb)
-			dropSystemCollectionMetadataIndexes(t, tb)
 
 			// Two named data collections - _default._default is not a configured collection.
 			scopesConfig := GetCollectionsConfig(t, tb, 2)
@@ -246,7 +245,7 @@ func TestDatabaseInitCollectionsForMetadataStoreMode(t *testing.T) {
 			require.NoError(t, err)
 			n1qlStore, ok := base.AsN1QLStore(dataStore)
 			require.True(t, ok, "expected %s to be a N1QLStore, got %T", base.DefaultScopeAndCollectionName(), dataStore)
-			indexes, err := n1qlStore.GetIndexes()
+			indexes, err := n1qlStore.GetIndexes(base.TestCtx(t))
 			require.NoError(t, err)
 			if testCase.expectDefaultCollectionInit {
 				require.NotEmpty(t, indexes, "expected indexes to have been built on %s", base.DefaultScopeAndCollectionName())
@@ -318,7 +317,6 @@ func TestDatabaseInitDefaultCollectionForMetadataStoreMode(t *testing.T) {
 			// online anywhere, so the database resolves to the separate users/roles indexes rather than
 			// the legacy syncDocs index - which is what the expected index sets below are computed with.
 			base.DropAllBucketIndexes(t, tb)
-			dropSystemCollectionMetadataIndexes(t, tb)
 
 			if testCase.legacyMetadataInDefault {
 				// Model a database that predates the system metadata collection. The per-DB sequence
@@ -382,7 +380,7 @@ func requireDefaultCollectionIndexes(t *testing.T, tb *base.TestBucket, indexesT
 	require.NoError(t, err)
 	n1qlStore, ok := base.AsN1QLStore(dataStore)
 	require.True(t, ok, "expected %s to be a N1QLStore, got %T", base.DefaultScopeAndCollectionName(), dataStore)
-	indexes, err := n1qlStore.GetIndexes()
+	indexes, err := n1qlStore.GetIndexes(base.TestCtx(t))
 	require.NoError(t, err)
 	expected := db.GetIndexNames(db.InitializeIndexOptions{
 		MetadataIndexes:     indexesType,
@@ -392,46 +390,20 @@ func requireDefaultCollectionIndexes(t *testing.T, tb *base.TestBucket, indexesT
 	require.ElementsMatch(t, expected, indexes, "unexpected indexes on %s", base.DefaultScopeAndCollectionName())
 }
 
-// RequireSystemCollectionHasMetadataIndexes asserts whether the metadata indexes are present on
-// _system._mobile. CBS omits system-scope collections from system:indexes, so this goes via
-// system:all_indexes rather than N1QLStore.GetIndexes, which reports nothing for those collections.
+// RequireSystemCollectionHasMetadataIndexes asserts whether the metadata indexes are present on _system._mobile.
 func RequireSystemCollectionHasMetadataIndexes(t *testing.T, tb *base.TestBucket, expectIndexes bool) {
 	t.Helper()
 	gocbBucket, err := base.AsGocbV2Bucket(tb.Bucket)
 	require.NoError(t, err)
 	n1qlStore, err := base.NewClusterOnlyN1QLStore(gocbBucket.GetCluster(), gocbBucket.BucketName(), base.SystemScope, base.SystemCollectionMobile)
 	require.NoError(t, err)
-	indexesMeta, err := base.GetSystemCollectionIndexesMeta(base.TestCtx(t), n1qlStore, base.SystemScope, base.SystemCollectionMobile, []string{"sg_users_x1", "sg_roles_x1"})
+	indexesMeta, err := base.GetIndexesMeta(base.TestCtx(t), n1qlStore, []string{"sg_users_x1", "sg_roles_x1"})
 	require.NoError(t, err)
 	if expectIndexes {
 		base.RequireKeysEqual(t, []string{"sg_users_x1", "sg_roles_x1"}, indexesMeta, "unexpected metadata indexes on %s", base.MobileSystemScopeAndCollectionName())
 	} else {
 		require.Empty(t, indexesMeta, "expected no metadata indexes on %s", base.MobileSystemScopeAndCollectionName())
 	}
-}
-
-// dropSystemCollectionMetadataIndexes drops the metadata indexes the bucket pool builds on
-// _system._mobile. base.DropAllBucketIndexes leaves them in place because it enumerates via
-// N1QLStore.GetIndexes, which doesn't see system-scope collections - to be fixed by CBG-5585, after
-// which this can go away.
-func dropSystemCollectionMetadataIndexes(t *testing.T, tb *base.TestBucket) {
-	t.Helper()
-	ctx := base.TestCtx(t)
-	gocbBucket, err := base.AsGocbV2Bucket(tb.Bucket)
-	require.NoError(t, err)
-	n1qlStore, err := base.NewClusterOnlyN1QLStore(gocbBucket.GetCluster(), gocbBucket.BucketName(), base.SystemScope, base.SystemCollectionMobile)
-	require.NoError(t, err)
-	for _, indexName := range []string{"sg_users_x1", "sg_roles_x1"} {
-		if err := base.DropIndex(ctx, n1qlStore, indexName); err != nil && !base.IsIndexNotFoundError(err) {
-			require.NoError(t, err, "error dropping index %s on %s", indexName, base.MobileSystemScopeAndCollectionName())
-		}
-	}
-	// DROP INDEX is asynchronous - wait for the drops to land, so the index initialization under test
-	// doesn't skip creating an index that's about to disappear.
-	require.Eventually(t, func() bool {
-		indexesMeta, err := base.GetSystemCollectionIndexesMeta(ctx, n1qlStore, base.SystemScope, base.SystemCollectionMobile, []string{"sg_users_x1", "sg_roles_x1"})
-		return err == nil && len(indexesMeta) == 0
-	}, 30*time.Second, 100*time.Millisecond, "metadata indexes on %s were not dropped", base.MobileSystemScopeAndCollectionName())
 }
 
 // TestDatabaseInitConfigChangeSameCollections tests modifications made to the database config while init is running.

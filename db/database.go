@@ -993,10 +993,7 @@ func (dbCtx *DatabaseContext) getDataStores() []sgbucket.DataStore {
 	for _, collection := range dbCtx.CollectionByID {
 		datastores = append(datastores, collection.dataStore)
 	}
-	_, hasDefaultCollection := dbCtx.CollectionByID[base.DefaultCollectionID]
-	if !hasDefaultCollection {
-		datastores = append(datastores, dbCtx.MetadataStore)
-	}
+	datastores = append(datastores, dbCtx.MetadataStore)
 	return datastores
 }
 
@@ -1021,6 +1018,8 @@ func (dbCtx *DatabaseContext) GetInUseIndexesFromDefs(indexDefs map[SGIndexType]
 			} else {
 				options.MetadataIndexes = IndexesMetadataOnly
 			}
+		} else if base.IsMobileSystemCollection(ds) {
+			options.MetadataIndexes = IndexesMetadataOnly
 		} else {
 			options.MetadataIndexes = IndexesWithoutMetadata
 		}
