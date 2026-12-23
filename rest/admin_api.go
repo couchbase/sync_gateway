@@ -1122,7 +1122,7 @@ func (h *handler) rollBackDbConfigUpdate(ctx base.NonCancellableContext, bucket,
 		h.server._removeDatabase(ctx.Ctx, dbName)
 		return err
 	}
-	base.WarnfCtx(h.ctx(), "got error rolling back database %q after failed update: %v", base.UD(dbName), errors.Join(fetchErr, lookupErr))
+base.WarnfCtx(h.ctx(), "got error rolling back database %q after failed update: %v", base.MD(dbName), errors.Join(fetchErr, lookupErr))
 	return err
 }
 
