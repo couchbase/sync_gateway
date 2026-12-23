@@ -2289,6 +2289,83 @@ func TestBlipDeletedRevBody(t *testing.T) {
 	})
 }
 
+// TestBlipSendDemotedTombstoneBody pulls a tombstone that is no longer the winning revision when it is sent, so its body
+// is read from storage, where it carries an internal _deleted property. The rev message must have an empty body.
+func TestBlipSendDemotedTombstoneBody(t *testing.T) {
+	const docID = "doc1"
+	testCases := []struct {
+		name            string
+		demoteTombstone func(rt *RestTester, tombstone DocVersion) error
+	}{
+		{
+			// A pre-4.0 backup body keeps _deleted in the body.
+			name: "legacy backup",
+			demoteTombstone: func(rt *RestTester, tombstone DocVersion) error {
+				resp := rt.SendAdminRequest(http.MethodPut, fmt.Sprintf("/{{.keyspace}}/%s?rev=%s", docID, tombstone.RevTreeID), `{"foo":"resurrected"}`)
+				if resp.Code != http.StatusCreated {
+					return fmt.Errorf("resurrecting %s: %d %s", docID, resp.Code, resp.Body.String())
+				}
+				backupKey := fmt.Sprintf("%s%s:%d:%s", base.RevPrefix, docID, len(tombstone.RevTreeID), tombstone.RevTreeID)
+				legacyBody := append([]byte{1}, []byte(`{"_deleted":true}`)...)
+				return rt.GetSingleDataStore().SetRaw(rt.Context(), backupKey, 0, nil, legacyBody)
+			},
+		},
+		{
+			// A winning tombstone that loses to a longer branch has _deleted stamped into its rev tree body.
+			name: "non-winning tombstone",
+			demoteTombstone: func(rt *RestTester, _ DocVersion) error {
+				resp := rt.SendAdminRequest(http.MethodPut, fmt.Sprintf("/{{.keyspace}}/%s?new_edits=false", docID), `{"foo":"branch","_revisions":{"start":3,"ids":["c","b"]}}`)
+				if resp.Code != http.StatusCreated {
+					return fmt.Errorf("adding branch to %s: %d %s", docID, resp.Code, resp.Body.String())
+				}
+				return nil
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			btcRunner := NewBlipTesterClientRunner(t)
+			btcRunner.SkipSubtest[VersionVectorSubtestName] = true // the legacy backup body is keyed by revtree ID
+			btcRunner.Run(func(t *testing.T) {
+				// Bypass the rev cache so the tombstone is loaded from the bucket rather than the cached copy from its write.
+				rt := NewRestTester(t, &RestTesterConfig{
+					GuestEnabled: true,
+					DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
+						CacheConfig: &CacheConfig{
+							RevCacheConfig: &RevCacheConfig{MaxItemCount: new(uint32)},
+						},
+					}},
+				})
+				defer rt.Close()
+
+				version := rt.PutDoc(docID, `{"foo":"bar"}`)
+				tombstoneVersion := rt.DeleteDoc(docID, version)
+				rt.WaitForPendingChanges()
+
+				// The client asks for the tombstone after this callback returns, so it is always read after the demote write.
+				var demoted atomic.Bool
+				client := btcRunner.NewBlipTesterClientOptsWithRT(rt, &BlipTesterClientOpts{
+					changesEntryCallback: func(changeDocID, _ string) {
+						if changeDocID == docID && demoted.CompareAndSwap(false, true) {
+							assert.NoError(t, tc.demoteTombstone(rt, tombstoneVersion), "demoting tombstone")
+						}
+					},
+				})
+				defer client.Close()
+				btcRunner.StartPull(client.id)
+
+				// The demoting revision can arrive first. This relies on a revtree client keeping a rev older than its
+				// latest, where an HLV client drops it (see BlipTesterCollectionClient.addRev).
+				msg := btcRunner.WaitForPullRevMessage(client.id, docID, tombstoneVersion)
+				assert.Equal(t, "1", msg.Properties[db.RevMessageDeleted])
+				body, err := msg.Body()
+				require.NoError(t, err)
+				assert.JSONEq(t, `{}`, string(body))
+			})
+		})
+	}
+}
+
 // CBG-2053: Test that the handleRev stats still increment correctly when going through the processRev function with
 // the stat mapping (processRevStats)
 func TestProcessRevIncrementsStat(t *testing.T) {

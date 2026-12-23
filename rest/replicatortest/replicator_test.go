@@ -9162,9 +9162,9 @@ func TestISGRInvalidRevTreeRepairedBeforeSend(t *testing.T) {
 }
 
 // TestActiveReplicatorPullTombstoneWithDeletedInBody pulls a tombstone whose stored body carries an internal _deleted
-// property, which the active peer's body validation rejects. Each case changes the doc on the passive peer as the
-// tombstone is fetched for sending, so it is no longer the winning revision and its body comes from storage.
-// Both peers are fixed: the sender covers an older receiver, and TestBlipDeletedRevBody covers an older sender.
+// property, which the active peer's body validation rejects. The doc is changed on the passive peer as the tombstone
+// is fetched for sending, so it is no longer the winning revision and its body comes from storage.
+// Both peers are fixed: TestBlipSendDemotedTombstoneBody covers the sender and TestBlipDeletedRevBody the receiver.
 func TestActiveReplicatorPullTombstoneWithDeletedInBody(t *testing.T) {
 	base.RequireNumTestBuckets(t, 2)
 
@@ -9189,17 +9189,8 @@ func TestActiveReplicatorPullTombstoneWithDeletedInBody(t *testing.T) {
 				return rt.GetSingleDataStore().SetRaw(rt.Context(), backupKey, 0, nil, legacyBody)
 			},
 		},
-		{
-			// A winning tombstone that loses to a longer branch has _deleted stamped into its rev tree body.
-			name: "non-winning tombstone",
-			demoteTombstone: func(rt *rest.RestTester, _ rest.DocVersion) error {
-				resp := rt.SendAdminRequest(http.MethodPut, fmt.Sprintf("/{{.keyspace}}/%s?new_edits=false", docID), `{"foo":"branch","_revisions":{"start":3,"ids":["c","b"]}}`)
-				if resp.Code != http.StatusCreated {
-					return fmt.Errorf("adding branch to %s: %d %s", docID, resp.Code, resp.Body.String())
-				}
-				return nil
-			},
-		},
+		// A non-winning tombstone is covered by TestBlipSendDemotedTombstoneBody only: its demoting branch is a
+		// conflict on the active peer if it arrives before the tombstone.
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -9230,24 +9221,16 @@ func TestActiveReplicatorPullTombstoneWithDeletedInBody(t *testing.T) {
 
 			// Demote the tombstone mid-fetch, after the changes feed announced it, so its body is read from storage.
 			// demoted is set after the demote write so that doc2, the checkpoint target, gets the highest sequence.
+			// The active peer handles revs concurrently, so the demoting revision can be applied before the tombstone.
 			var demoteStarted, demoted atomic.Bool
-			activeCollection, activeCtx := activeRT.GetSingleTestDatabaseCollection()
 			passiveRT.LeakyBucket().SetGetWithXattrCallback(func(key string) error {
-				if key != docID {
+				if key != docID || !demoteStarted.CompareAndSwap(false, true) {
 					return nil
 				}
-				if demoteStarted.CompareAndSwap(false, true) {
-					defer demoted.Store(true)
-					err := tc.demoteTombstone(passiveRT, tombstoneVersion)
-					assert.NoError(t, err, "demoting tombstone")
-					return err
-				}
-				// The active peer handles revs concurrently, so hold the demoting revision until the tombstone is applied.
-				// Fetches made by the demote write itself run before demoted is set.
-				if demoted.Load() {
-					return waitForTombstone(activeCtx, activeCollection, docID, tombstoneVersion.RevTreeID)
-				}
-				return nil
+				defer demoted.Store(true)
+				err := tc.demoteTombstone(passiveRT, tombstoneVersion)
+				assert.NoError(t, err, "demoting tombstone")
+				return err
 			})
 
 			ar, err := db.NewActiveReplicator(activeRT.Context(), &db.ActiveReplicatorConfig{
@@ -9284,25 +9267,17 @@ func TestActiveReplicatorPullTombstoneWithDeletedInBody(t *testing.T) {
 				assert.Equal(c, strconv.FormatUint(doc2.Sequence, 10), ar.GetStatus(activeRT.Context()).LastSeqPull)
 			}, 10*time.Second, 50*time.Millisecond)
 
-			doc, err := activeCollection.GetDocument(activeCtx, docID, db.DocUnmarshalAll)
+			// The tombstone's body is validated even if the demoting revision was applied first, so a rejection is counted
+			// whatever order the revs arrive in.
+			assert.Equal(t, int64(0), ar.GetStatus(activeRT.Context()).RejectedLocal)
+
+			passiveDoc1, err := passiveCollection.GetDocument(passiveCtx, docID, db.DocUnmarshalSync)
 			require.NoError(t, err)
-			tombstoneRev, ok := doc.History[tombstoneVersion.RevTreeID]
-			require.True(t, ok, "tombstone %s was not pulled", tombstoneVersion.RevTreeID)
-			assert.True(t, tombstoneRev.Deleted)
+			activeCollection, activeCtx := activeRT.GetSingleTestDatabaseCollection()
+			activeDoc1, err := activeCollection.GetDocument(activeCtx, docID, db.DocUnmarshalSync)
+			require.NoError(t, err)
+			assert.NotNil(t, activeDoc1.History[tombstoneVersion.RevTreeID], "tombstone %s was not pulled", tombstoneVersion.RevTreeID)
+			assert.Equal(t, passiveDoc1.GetRevTreeID(), activeDoc1.GetRevTreeID())
 		})
 	}
-}
-
-// waitForTombstone waits for revID to be stored as a tombstone on the collection.
-func waitForTombstone(ctx context.Context, collection *db.DatabaseCollection, docID, revID string) error {
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		doc, err := collection.GetDocument(ctx, docID, db.DocUnmarshalSync)
-		if err != nil {
-			return err
-		}
-		if rev, ok := doc.History[revID]; ok && rev.Deleted {
-			return nil
-		}
-	}
-	return fmt.Errorf("timed out waiting for tombstone %s/%s", docID, revID)
 }
