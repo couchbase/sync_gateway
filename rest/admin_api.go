@@ -970,99 +970,21 @@ func (h *handler) handlePutDbConfig() (err error) {
 	var updatedDbConfig *DatabaseConfig
 	var previousAuditEnabled, updatedAuditEnabled bool
 	var updatedAuditEvents []uint
-	cas, err := h.server.BootstrapContext.UpdateConfig(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbConfig.Name, func(bucketDbConfig *DatabaseConfig) (updatedConfig *DatabaseConfig, err error) {
-		if h.headerDoesNotMatchEtag(bucketDbConfig.Version) {
-			return nil, base.HTTPErrorf(http.StatusPreconditionFailed, "Provided If-Match header does not match current config version")
-		}
-		oldBucketDbConfig := bucketDbConfig.DbConfig
-		previousCollectionMap := bucketDbConfig.Scopes.CollectionMap()
-		previousAuditEnabled, _ = oldBucketDbConfig.IsAuditLoggingEnabled()
-
-		// Snapshot the persisted providers before the merge below, to compare against when deciding
-		// which providers need revalidating. This has to be a deep copy: oldBucketDbConfig is a
-		// shallow copy, so on a POST its provider map is the same one ConfigMerge mutates in place,
-		// and every provider would then compare as unchanged.
-		//
-		// The persisted config is the right basis rather than this node's loaded one - another node
-		// may have updated the config in the bucket and this node not polled it yet, which would
-		// otherwise mean comparing against a stale view.
-		var persistedOIDCProviders auth.OIDCProviderMap
-		if oldBucketDbConfig.OIDCConfig != nil {
-			if err := base.DeepCopyInefficient(&persistedOIDCProviders, oldBucketDbConfig.OIDCConfig.Providers); err != nil {
-				return nil, err
-			}
-		}
-
-		if h.rq.Method == http.MethodPost {
-			base.TracefCtx(h.ctx(), base.KeyConfig, "merging upserted config into bucket config")
-			if err := base.ConfigMerge(&bucketDbConfig.DbConfig, dbConfig); err != nil {
-				return nil, err
-			}
-		} else {
-			base.TracefCtx(h.ctx(), base.KeyConfig, "using config as-is without merge")
-			bucketDbConfig.DbConfig = *dbConfig
-		}
-
-		// Update ImportVersion if new collections are being added to the database
-		if bucketDbConfig.Scopes.HasNewCollection(previousCollectionMap) {
-			bucketDbConfig.ImportVersion++
-			base.InfofCtx(h.ctx(), base.KeyConfig, "Import version incremented to %d, new collections detected", bucketDbConfig.ImportVersion)
-		}
-
-		if err := dbConfig.validatePersistentDbConfig(); err != nil {
-			return nil, base.NewHTTPError(http.StatusBadRequest, err.Error())
-		}
-		// Mark only the providers that are new or changed relative to the persisted config, so an
-		// update that leaves a provider untouched does not re-run discovery against it. Done on the
-		// merged config, so on a POST it also covers providers carried over from the bucket.
-		if err := bucketDbConfig.OIDCConfig.SetRevalidationFlags(persistedOIDCProviders); err != nil {
-			return nil, base.NewHTTPError(http.StatusBadRequest, err.Error())
-		}
-
-		if err := bucketDbConfig.validateConfigUpdate(h.ctx(), oldBucketDbConfig, validateOIDC); err != nil {
-			return nil, base.NewHTTPError(http.StatusBadRequest, err.Error())
-		}
-
-		bucketDbConfig.Version, err = GenerateDatabaseConfigVersionID(h.ctx(), bucketDbConfig.Version, &bucketDbConfig.DbConfig)
-		if err != nil {
+	cas, err := h.server.BootstrapContext.UpdateConfig(h.ctx(), bucket, h.server.Config.Bootstrap.ConfigGroupID, dbConfig.Name, func(bucketDbConfig *DatabaseConfig) (*DatabaseConfig, error) {
+		previousAuditEnabled, _ = bucketDbConfig.IsAuditLoggingEnabled()
+		if err := h.mergeDbConfigUpdate(bucketDbConfig, dbConfig, validateOIDC); err != nil {
 			return nil, err
 		}
-
-		bucketDbConfig.SGVersion = base.ProductVersion.String()
 		updatedDbConfig = bucketDbConfig
-
-		// take a copy to stamp credentials and load before we persist
-		var tmpConfig DatabaseConfig
-		if err = base.DeepCopyInefficient(&tmpConfig, bucketDbConfig); err != nil {
-			return nil, err
-		}
-
-		// we need to set the new dbConfig cfgCas to the old version to avoid the background task polling server for config changes from reloading a
-		// previous persisted config during the update dbConfig process
-		tmpConfig.cfgCas = bucketDbConfig.cfgCas
-		dbCreds, _ := h.server.Config.DatabaseCredentials[dbName]
-		bucketCreds, _ := h.server.Config.BucketCredentials[bucket]
-		if err := tmpConfig.setup(h.ctx(), dbName, h.server.Config.Bootstrap, dbCreds, bucketCreds); err != nil {
-			return nil, err
-		}
-
 		// Load the new dbConfig before we persist the update.
-		err = h.server.ReloadDatabaseWithConfig(contextNoCancel, tmpConfig)
-		if err != nil {
+		if err := h.loadDbConfig(contextNoCancel, bucket, dbName, bucketDbConfig); err != nil {
 			return nil, err
 		}
 		updatedAuditEnabled, updatedAuditEvents = bucketDbConfig.IsAuditLoggingEnabled()
 		return bucketDbConfig, nil
 	})
-
 	if err != nil {
-		base.WarnfCtx(h.ctx(), "Couldn't update config for database - rolling back: %v", err)
-		// failed to start the new database config - rollback and return the original error for the user
-		// pass forceReload flag down stack to reset the cas to force the reload of the previous config from the bucket
-		if _, err := h.server.fetchAndLoadDatabase(contextNoCancel, dbName, true); err != nil {
-			base.WarnfCtx(h.ctx(), "got error rolling back database %q after failed update: %v", base.UD(dbName), err)
-		}
-		return err
+		return h.rollBackDbConfigUpdate(contextNoCancel, dbName, err)
 	}
 	auditDbAuditEnabled(h.ctx(), dbName, previousAuditEnabled, updatedAuditEnabled, updatedAuditEvents)
 	// store the cas in the loaded config after a successful update
@@ -1076,6 +998,99 @@ func (h *handler) handlePutDbConfig() (err error) {
 
 	base.Audit(h.ctx(), base.AuditIDUpdateDatabaseConfig, auditFields)
 	return base.HTTPErrorf(http.StatusCreated, "updated")
+}
+
+// mergeDbConfigUpdate applies update to bucketDbConfig in place, as a merge for a POST or a replace for a PUT.
+func (h *handler) mergeDbConfigUpdate(bucketDbConfig *DatabaseConfig, update *DbConfig, validateOIDC bool) error {
+	if h.headerDoesNotMatchEtag(bucketDbConfig.Version) {
+		return base.HTTPErrorf(http.StatusPreconditionFailed, "Provided If-Match header does not match current config version")
+	}
+	oldBucketDbConfig := bucketDbConfig.DbConfig
+	previousCollectionMap := bucketDbConfig.Scopes.CollectionMap()
+
+	// Snapshot the persisted providers before the merge below, to compare against when deciding
+	// which providers need revalidating. This has to be a deep copy: oldBucketDbConfig is a
+	// shallow copy, so on a POST its provider map is the same one ConfigMerge mutates in place,
+	// and every provider would then compare as unchanged.
+	//
+	// The persisted config is the right basis rather than this node's loaded one - another node
+	// may have updated the config in the bucket and this node not polled it yet, which would
+	// otherwise mean comparing against a stale view.
+	var persistedOIDCProviders auth.OIDCProviderMap
+	if oldBucketDbConfig.OIDCConfig != nil {
+		if err := base.DeepCopyInefficient(&persistedOIDCProviders, oldBucketDbConfig.OIDCConfig.Providers); err != nil {
+			return err
+		}
+	}
+
+	if h.rq.Method == http.MethodPost {
+		base.TracefCtx(h.ctx(), base.KeyConfig, "merging upserted config into bucket config")
+		if err := base.ConfigMerge(&bucketDbConfig.DbConfig, update); err != nil {
+			return err
+		}
+	} else {
+		base.TracefCtx(h.ctx(), base.KeyConfig, "using config as-is without merge")
+		bucketDbConfig.DbConfig = *update
+	}
+
+	// Update ImportVersion if new collections are being added to the database
+	if bucketDbConfig.Scopes.HasNewCollection(previousCollectionMap) {
+		bucketDbConfig.ImportVersion++
+		base.InfofCtx(h.ctx(), base.KeyConfig, "Import version incremented to %d, new collections detected", bucketDbConfig.ImportVersion)
+	}
+
+	if err := update.validatePersistentDbConfig(); err != nil {
+		return base.NewHTTPError(http.StatusBadRequest, err.Error())
+	}
+	// Mark only the providers that are new or changed relative to the persisted config, so an
+	// update that leaves a provider untouched does not re-run discovery against it. Done on the
+	// merged config, so on a POST it also covers providers carried over from the bucket.
+	if err := bucketDbConfig.OIDCConfig.SetRevalidationFlags(persistedOIDCProviders); err != nil {
+		return base.NewHTTPError(http.StatusBadRequest, err.Error())
+	}
+
+	if err := bucketDbConfig.validateConfigUpdate(h.ctx(), oldBucketDbConfig, validateOIDC); err != nil {
+		return base.NewHTTPError(http.StatusBadRequest, err.Error())
+	}
+
+	version, err := GenerateDatabaseConfigVersionID(h.ctx(), bucketDbConfig.Version, &bucketDbConfig.DbConfig)
+	if err != nil {
+		return err
+	}
+	bucketDbConfig.Version = version
+
+	bucketDbConfig.SGVersion = base.ProductVersion.String()
+	return nil
+}
+
+// loadDbConfig loads config on this node without persisting it.
+func (h *handler) loadDbConfig(ctx base.NonCancellableContext, bucket, dbName string, config *DatabaseConfig) error {
+	// take a copy to stamp credentials and load before we persist
+	var tmpConfig DatabaseConfig
+	if err := base.DeepCopyInefficient(&tmpConfig, config); err != nil {
+		return err
+	}
+
+	// we need to set the new dbConfig cfgCas to the old version to avoid the background task polling server for config changes from reloading a
+	// previous persisted config during the update dbConfig process
+	tmpConfig.cfgCas = config.cfgCas
+	dbCreds, _ := h.server.Config.DatabaseCredentials[dbName]
+	bucketCreds, _ := h.server.Config.BucketCredentials[bucket]
+	if err := tmpConfig.setup(h.ctx(), dbName, h.server.Config.Bootstrap, dbCreds, bucketCreds); err != nil {
+		return err
+	}
+	return h.server.ReloadDatabaseWithConfig(ctx, tmpConfig)
+}
+
+// rollBackDbConfigUpdate reloads the config in the bucket after a failed update, and returns the update's error.
+func (h *handler) rollBackDbConfigUpdate(ctx base.NonCancellableContext, dbName string, err error) error {
+	base.WarnfCtx(h.ctx(), "Couldn't update config for database - rolling back: %v", err)
+	// failed to start the new database config - rollback and return the original error for the user
+	// pass forceReload flag down stack to reset the cas to force the reload of the previous config from the bucket
+	if _, fetchErr := h.server.fetchAndLoadDatabase(ctx, dbName, true); fetchErr != nil {
+		base.WarnfCtx(h.ctx(), "got error rolling back database %q after failed update: %v", base.UD(dbName), fetchErr)
+	}
+	return err
 }
 
 type HandleDbAuditConfigBody struct {
