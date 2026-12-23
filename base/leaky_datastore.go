@@ -594,12 +594,12 @@ func (lds *LeakyDataStore) waitUntilQueryServiceReady(timeout time.Duration) err
 	return n1qlStore.waitUntilQueryServiceReady(timeout)
 }
 
-func (lds *LeakyDataStore) GetIndexes() (indexes []string, err error) {
+func (lds *LeakyDataStore) GetIndexes(ctx context.Context) (indexes []string, err error) {
 	n1qlStore, err := lds.getN1QLStore()
 	if err != nil {
 		return nil, err
 	}
-	return n1qlStore.GetIndexes()
+	return n1qlStore.GetIndexes(ctx)
 }
 
 func (lds *LeakyDataStore) Scan(ctx context.Context, scanType sgbucket.ScanType, opts sgbucket.ScanOptions) (sgbucket.ScanResultIterator, error) {
