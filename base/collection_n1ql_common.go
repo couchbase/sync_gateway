@@ -619,7 +619,8 @@ func WaitForIndexesOnline(ctx context.Context, keyspace string, mgr *indexManage
 		watchedOnlineIndexCount := 0
 		currIndexes, err := mgr.GetAllIndexes()
 		if err != nil {
-			return false, err, nil
+			WarnfCtx(ctx, "Error getting state of indexes on %s, will retry if allowed: %v", MD(keyspace), err)
+			return true, err, nil
 		}
 		// check each of the current indexes state, add to map once finished to make sure each index online is only being logged once
 		for i := range currIndexes {
@@ -722,7 +723,8 @@ func WaitForSystemCollectionIndexesOnline(ctx context.Context, store N1QLStore, 
 		watchedOnlineIndexCount := 0
 		currIndexes, err := GetSystemCollectionIndexesMeta(ctx, store, scopeName, collectionName, indexNames)
 		if err != nil {
-			return false, err, nil
+			WarnfCtx(ctx, "Error getting state of indexes on %s, will retry if allowed: %v", MD(keyspace), err)
+			return true, err, nil
 		}
 		for _, idx := range currIndexes {
 			if idx.State == IndexStateOnline {
