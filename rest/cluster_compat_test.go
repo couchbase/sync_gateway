@@ -647,8 +647,8 @@ func TestClusterCompatAppliedDBVersionUpdatedByUpdateConfigAndReloadDatabase(t *
 // TestUpdateDbConfigWithConcurrentPeerHeartbeats verifies that POST /{db}/_config succeeds when a peer
 // heartbeat writes the registry during every database reload, and that the reload is not repeated.
 func TestUpdateDbConfigWithConcurrentPeerHeartbeats(t *testing.T) {
-	// Heartbeat from inside the reload, between UpdateConfig's registry read and write, so every
-	// attempt that reloads the database gets a CAS mismatch.
+	// Heartbeat from inside the reload, which runs before UpdateConfig reads the registry. If UpdateConfig reloads the
+	// database between its registry read and write, the heartbeat causes a CAS mismatch on every attempt.
 	var reloads atomic.Int32
 	var rt *RestTester
 	rt = NewRestTester(t, &RestTesterConfig{
