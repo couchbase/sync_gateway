@@ -1987,6 +1987,63 @@ func TestMultipleOutstandingChangesSubscriptions(t *testing.T) {
 	base.RequireWaitForStat(t, pullStats.NumPullReplActiveContinuous.Value, 0)
 }
 
+// TestSubChangesRetryAfterRejectedRequest makes sure that a subChanges request rejected as invalid doesn't count as the
+// collection's active subscription, so that a client can send a corrected request on the same connection.
+func TestSubChangesRetryAfterRejectedRequest(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg)
+
+	testCases := []struct {
+		name          string
+		properties    blip.Properties
+		body          string
+		expectedError string
+	}{
+		{
+			name:          "unknown filter",
+			properties:    blip.Properties{db.SubChangesContinuous: "true", db.SubChangesFilter: "unknown"},
+			expectedError: "Unknown filter",
+		},
+		{
+			name:          "channel filter with no channels",
+			properties:    blip.Properties{db.SubChangesContinuous: "true", db.SubChangesFilter: base.ByChannelFilter},
+			expectedError: "Missing 'channels' filter parameter",
+		},
+		{
+			name:          "docIDs with continuous",
+			properties:    blip.Properties{db.SubChangesContinuous: "true"},
+			body:          `{"docIDs": ["doc1"]}`,
+			expectedError: "DocIDs filter not supported for continuous subChanges",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			bt := NewBlipTester(t)
+			defer bt.Close()
+
+			rejected := bt.newRequest()
+			rejected.SetProfile(db.MessageSubChanges)
+			maps.Copy(rejected.Properties, testCase.properties)
+			if testCase.body != "" {
+				rejected.SetBody([]byte(testCase.body))
+			}
+			bt.Send(rejected)
+			body, err := rejected.Response().Body()
+			require.NoError(t, err)
+			require.Equal(t, "400", rejected.Response().Properties[db.BlipErrorCode], "resp: %s", body)
+			require.Contains(t, string(body), testCase.expectedError)
+
+			// Nothing was subscribed above, so a valid request must be accepted.
+			retry := bt.newRequest()
+			retry.SetProfile(db.MessageSubChanges)
+			retry.Properties[db.SubChangesContinuous] = "true"
+			bt.Send(retry)
+			body, err = retry.Response().Body()
+			require.NoError(t, err)
+			require.Empty(t, retry.Response().Properties[db.BlipErrorCode], "resp: %s", body)
+		})
+	}
+}
+
 func TestBlipInternalPropertiesHandling(t *testing.T) {
 	ctx := base.TestCtx(t)
 	base.LongRunningTest(t)
