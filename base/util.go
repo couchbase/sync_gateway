@@ -630,6 +630,21 @@ func CreateMaxDoublingSleeperFunc(maxNumAttempts, initialTimeToSleepMs int, maxS
 
 }
 
+// CreateMaxDoublingJitterSleeperFunc is CreateMaxDoublingSleeperFunc with each sleep picked at random from [d/2, 3d/2),
+// where d is the doubling sleep. The average total wait stays the same, but retriers that started together, such as
+// several nodes starting the same database, drift apart instead of retrying in lockstep. A single sleep can be up to
+// 1.5 times maxSleepPerRetry.
+func CreateMaxDoublingJitterSleeperFunc(maxNumAttempts int, initialSleep, maxSleepPerRetry time.Duration) RetrySleeper {
+	doublingSleeper := CreateMaxDoublingSleeperFunc(maxNumAttempts, int(initialSleep.Milliseconds()), int(maxSleepPerRetry.Milliseconds()))
+	return func(numAttempts int) (bool, int) {
+		shouldContinue, timeToSleepMs := doublingSleeper(numAttempts)
+		if !shouldContinue || timeToSleepMs <= 0 {
+			return shouldContinue, timeToSleepMs
+		}
+		return true, timeToSleepMs/2 + mathrand.Intn(timeToSleepMs)
+	}
+}
+
 // CreateIndefiniteSleeperFunc waits a fixed interval before retrying - without any upper bound on number of attempts.
 func CreateIndefiniteSleeperFunc(timeToSleepMs int) RetrySleeper {
 	return func(_ int) (bool, int) {
