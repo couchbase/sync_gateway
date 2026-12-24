@@ -48,6 +48,8 @@ put:
       description: Log keys successfully replaced.
     '400':
       $ref: ../../components/responses.yaml#/request-problem
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   deprecated: true
   tags:
     - Server
@@ -75,6 +77,8 @@ post:
       description: Log keys successfully updated.
     '400':
       $ref: ../../components/responses.yaml#/request-problem
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   deprecated: true
   tags:
     - Server

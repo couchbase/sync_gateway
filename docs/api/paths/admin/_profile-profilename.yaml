@@ -41,6 +41,8 @@ post:
       $ref: ../../components/responses.yaml#/request-problem
     '404':
       $ref: ../../components/responses.yaml#/Not-found
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Profiling
   operationId: post__profile-profilename

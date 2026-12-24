@@ -47,6 +47,8 @@ post:
         application/json:
           schema:
             $ref: ../../components/schemas.yaml#/IndexInitStatus
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '503':
       description: Service Unavailable
       content:

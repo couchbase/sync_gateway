@@ -86,6 +86,7 @@ func TestFillConfigWithFlagsValidVals(t *testing.T) {
 		"-bootstrap.server_tls_skip_verify=true",   // *bool
 		"-bootstrap.config_update_frequency", "2h", // *base.ConfigDuration
 		"-api.max_connections", "5", // uint
+		"-api.max_request_size", "1024", // *int64
 		"-api.cors.origin", "*,example.com,test.net", // []string
 		"-api.cors.max_age", "-5", // int
 		"-logging.redaction_level", "full", // RedactionLevel
@@ -102,6 +103,7 @@ func TestFillConfigWithFlagsValidVals(t *testing.T) {
 	assert.Equal(t, "testServer", config.Bootstrap.Server)
 	assert.Equal(t, new(true), config.Bootstrap.ServerTLSSkipVerify)
 	assert.Equal(t, uint(5), config.API.MaximumConnections)
+	assert.Equal(t, new(int64(1024)), config.API.MaxRequestSize)
 	require.NotNil(t, config.Bootstrap.ConfigUpdateFrequency)
 	assert.Equal(t, base.NewConfigDuration(time.Hour*2), config.Bootstrap.ConfigUpdateFrequency)
 	assert.Equal(t, []string{"*", "example.com", "test.net"}, config.API.CORS.Origin)

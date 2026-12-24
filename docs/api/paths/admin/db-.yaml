@@ -167,6 +167,8 @@ put:
         application/json:
           schema:
             $ref: ../../components/schemas.yaml#/HTTP-Error
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '500':
       description: A server error occurred
       content:

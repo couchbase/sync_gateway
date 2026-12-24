@@ -124,6 +124,8 @@ put:
       $ref: ../../components/responses.yaml#/Not-found
     '409':
       $ref: ../../components/responses.yaml#/Conflict
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Document
   operationId: put_keyspace-docid-attach
