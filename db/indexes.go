@@ -12,14 +12,12 @@ package db
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/couchbase/sync_gateway/base"
-	pkgerrors "github.com/pkg/errors"
 )
 
 const (
@@ -268,19 +266,8 @@ func (i *SGIndex) shouldCreate(options InitializeIndexOptions) bool {
 	return true
 }
 
-// Creates index associated with specified SGIndex if not already present.  Always defers build - a subsequent BUILD INDEX
-// will need to be invoked for any created indexes.
-func (i *SGIndex) createIfNeeded(ctx context.Context, bucket base.N1QLStore, options InitializeIndexOptions) error {
-	if options.NumPartitions < 1 {
-		return fmt.Errorf("Invalid number of partitions specified for index %s: %d, needs to be greater than 0", i.simpleName, options.NumPartitions)
-	}
-	indexName := i.fullIndexName(options.NumPartitions)
-
-	// Create index
-	base.InfofCtx(ctx, base.KeyQuery, "Creating index %s if it doesn't already exist...", indexName)
-	indexExpression := replaceSyncTokensIndex(i.expression)
-	filterExpression := replaceSyncTokensIndex(i.filterExpression)
-
+// definition returns the index to create for SGIndex. The build is always deferred, so a BUILD INDEX must follow.
+func (i *SGIndex) definition(options InitializeIndexOptions) base.IndexDefinition {
 	n1qlOptions := &base.N1qlIndexOptions{
 		DeferBuild:      true,
 		NumReplica:      options.NumReplicas,
@@ -289,37 +276,12 @@ func (i *SGIndex) createIfNeeded(ctx context.Context, bucket base.N1QLStore, opt
 	if i.partitionable && options.NumPartitions > 1 {
 		n1qlOptions.NumPartitions = &options.NumPartitions
 	}
-
-	// Initial retry 1 seconds, max wait 30s, waits up to 10m
-	sleeper := base.CreateMaxDoublingSleeperFunc(20, 1000, 30000)
-
-	// start a retry loop to create index,
-	worker := func() (shouldRetry bool, err error, value any) {
-		err = bucket.CreateIndexIfNotExists(ctx, indexName, indexExpression, filterExpression, n1qlOptions)
-		if err != nil {
-			switch {
-			case strings.Contains(err.Error(), "syntax error"):
-				return false, err, nil
-			case strings.Contains(err.Error(), "not enough indexer nodes"):
-				return false, fmt.Errorf("Unable to create indexes with the specified number of replicas (%d).  Increase the number of index nodes, or modify 'num_index_replicas' in your Sync Gateway database config.", options.NumReplicas), nil
-			case errors.Is(err, base.ErrIndexBackgroundRetry):
-				base.DebugfCtx(ctx, base.KeyQuery, "Index %q creation failed but will be retried on server - will wait for index readiness: %v", indexName, err)
-				return false, err, nil
-			}
-			base.WarnfCtx(ctx, "Error creating index %s: %v - will retry.", indexName, err)
-		}
-		return err != nil, err, nil
+	return base.IndexDefinition{
+		Name:       i.fullIndexName(options.NumPartitions),
+		Expression: replaceSyncTokensIndex(i.expression),
+		Filter:     replaceSyncTokensIndex(i.filterExpression),
+		Options:    n1qlOptions,
 	}
-
-	description := fmt.Sprintf("Attempt to create index %s", indexName)
-	err, _ := base.RetryLoop(ctx, description, worker, sleeper)
-
-	if err != nil {
-		return pkgerrors.Wrapf(err, "Error installing Couchbase index: %v", indexName)
-	}
-
-	base.InfofCtx(ctx, base.KeyQuery, "Index %s created successfully", indexName)
-	return nil
 }
 
 // CollectionIndexesType defines whether a collection represents the metadata collection, a standard collection, or both
@@ -414,33 +376,18 @@ func InitializeIndexes(ctx context.Context, n1QLStore base.N1QLStore, options In
 
 	base.InfofCtx(ctx, base.KeyAll, "Initializing %d indexes with numReplicas: %d...", len(requiredIndexes), options.NumReplicas)
 
-	createRequiredIndexes := func(ctx context.Context) error {
-		for _, idx := range requiredIndexes {
-			err := idx.sgIndex.createIfNeeded(ctx, n1QLStore, options)
-			if err != nil {
-				if !errors.Is(err, base.ErrIndexBackgroundRetry) {
-					return base.RedactErrorf("Unable to install index %s: %v", base.MD(idx.sgIndex.simpleName), err)
-				}
-			}
-		}
-		return nil
+	indexDefinitions := make([]base.IndexDefinition, 0, len(requiredIndexes))
+	for _, idx := range requiredIndexes {
+		indexDefinitions = append(indexDefinitions, idx.sgIndex.definition(options))
 	}
-	if err := createRequiredIndexes(ctx); err != nil {
-		return err
-	}
-
-	fullIndexNames := requiredIndexes.FullIndexNames()
-	// Issue BUILD INDEX for any deferred indexes. createIfNeeded uses CREATE INDEX ... IF NOT EXISTS, so creating
-	// every required index again is safe if the build finds that one of them was never created.
-	buildErr := base.BuildDeferredIndexesWithRecreate(ctx, n1QLStore, fullIndexNames, createRequiredIndexes)
-	if buildErr != nil {
-		base.InfofCtx(ctx, base.KeyQuery, "Error building deferred indexes.  Error: %v", buildErr)
+	if buildErr := base.CreateAndBuildDeferredIndexes(ctx, n1QLStore, indexDefinitions); buildErr != nil {
+		base.InfofCtx(ctx, base.KeyQuery, "Error creating or building deferred indexes: %v", buildErr)
 		return buildErr
 	}
 
 	// Issue a consistency=request_plus query against critical indexes to guarantee indexing is complete and indexes are ready.
 	base.InfofCtx(ctx, base.KeyAll, "Verifying index availability...")
-	if err := n1QLStore.WaitForIndexesOnline(ctx, fullIndexNames, options.WaitForIndexesOnlineOption); err != nil {
+	if err := n1QLStore.WaitForIndexesOnline(ctx, requiredIndexes.FullIndexNames(), options.WaitForIndexesOnlineOption); err != nil {
 		return err
 	}
 

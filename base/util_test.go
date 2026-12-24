@@ -200,7 +200,7 @@ func TestCreateJitterSleeperFunc(t *testing.T) {
 func TestCreateMaxDoublingJitterSleeperFunc(t *testing.T) {
 
 	maxNumAttempts := 6
-	sleeper := CreateMaxDoublingJitterSleeperFunc(maxNumAttempts, 100, 400)
+	sleeper := CreateMaxDoublingJitterSleeperFunc(maxNumAttempts, 100*time.Millisecond, 400*time.Millisecond)
 
 	// The doubling sleeps are 100, 200, 400, 400, 400, 400 - each jittered sleep is in [d/2, 3d/2).
 	for i, d := range []int{100, 200, 400, 400, 400, 400} {

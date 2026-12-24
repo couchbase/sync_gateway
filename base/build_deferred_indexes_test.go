@@ -12,33 +12,38 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
 )
 
-// buildErrorsN1QLStore is a N1QLStore that only handles BUILD INDEX statements. Each build returns the next error from
-// buildErrs, and builds after the last one succeed. Any other method panics on the nil embedded N1QLStore.
-type buildErrorsN1QLStore struct {
+// scriptedN1QLStore is a N1QLStore that only handles index creates and builds. Each call returns the next error from
+// createErrs or buildErrs, and calls after the last one succeed. Any other method panics on the nil embedded N1QLStore.
+type scriptedN1QLStore struct {
 	N1QLStore
-	lock       sync.Mutex
-	buildErrs  []error
-	buildCalls int
+	createErrs  []error
+	buildErrs   []error
+	createCalls int
+	buildCalls  int
 }
 
-func (s *buildErrorsN1QLStore) EscapedKeyspace() string {
+func (s *scriptedN1QLStore) CreateIndexIfNotExists(context.Context, string, string, string, *N1qlIndexOptions) error {
+	s.createCalls++
+	if s.createCalls > len(s.createErrs) {
+		return nil
+	}
+	return s.createErrs[s.createCalls-1]
+}
+
+func (s *scriptedN1QLStore) EscapedKeyspace() string {
 	return "`bucket`.`scope`.`collection`"
 }
 
-func (s *buildErrorsN1QLStore) executeStatement(statement string) error {
+func (s *scriptedN1QLStore) executeStatement(statement string) error {
 	if !strings.HasPrefix(statement, "BUILD INDEX") {
 		return errors.New("unexpected statement: " + statement)
 	}
-	s.lock.Lock()
-	defer s.lock.Unlock()
 	s.buildCalls++
 	if s.buildCalls > len(s.buildErrs) {
 		return nil
@@ -46,112 +51,91 @@ func (s *buildErrorsN1QLStore) executeStatement(statement string) error {
 	return s.buildErrs[s.buildCalls-1]
 }
 
-func (s *buildErrorsN1QLStore) numBuildCalls() int {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	return s.buildCalls
-}
+var testRolesIndex = []IndexDefinition{{Name: "sg_roles_x1", Expression: "roles", Options: &N1qlIndexOptions{DeferBuild: true}}}
 
-// recreateCounter is a recreate function for BuildDeferredIndexesWithRecreate that counts its calls and returns err.
-type recreateCounter struct {
-	lock  sync.Mutex
-	calls int
-	err   error
-}
-
-func (r *recreateCounter) recreate(context.Context) error {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	r.calls++
-	return r.err
-}
-
-func (r *recreateCounter) numCalls() int {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	return r.calls
-}
-
-func TestBuildDeferredIndexesWithRecreate(t *testing.T) {
+func TestCreateAndBuildDeferredIndexesRetry(t *testing.T) {
 	indexNotFoundErr := errors.New("[5000] GSI index sg_roles_x1 not found.")
+	// A syntax error stops the retries, and any other create error is retried.
+	createErr := errors.New("syntax error")
+	transientCreateErr := errors.New("Index creation failed")
+	transientBuildErr := errors.New("Indexer is not ready")
 
 	testCases := []struct {
-		name              string
-		buildErrs         []error
-		withRecreate      bool
-		recreateErr       error
-		wantBuildCalls    int
-		wantRecreateCalls int
+		name            string
+		createErrs      []error
+		buildErrs       []error
+		wantErr         error
+		wantCreateCalls int
+		wantBuildCalls  int
 	}{
 		{
-			name:           "built first time",
-			withRecreate:   true,
-			wantBuildCalls: 1,
+			name:            "built first time",
+			wantCreateCalls: 1,
+			wantBuildCalls:  1,
 		},
 		{
-			// Fewer not found errors than buildIndexNotFoundRecreateAfter are a propagation delay, so no recreate.
-			name:           "index shows up before the recreate threshold",
-			buildErrs:      []error{indexNotFoundErr, indexNotFoundErr},
-			withRecreate:   true,
-			wantBuildCalls: 3,
+			name:            "first create error is returned without a build",
+			createErrs:      []error{createErr},
+			wantErr:         createErr,
+			wantCreateCalls: 1,
+			wantBuildCalls:  0,
 		},
 		{
-			name:              "lost index is created again",
-			buildErrs:         []error{indexNotFoundErr, indexNotFoundErr, indexNotFoundErr},
-			withRecreate:      true,
-			wantBuildCalls:    4,
-			wantRecreateCalls: 1,
+			name:            "transient create error is retried",
+			createErrs:      []error{transientCreateErr},
+			wantCreateCalls: 2,
+			wantBuildCalls:  1,
 		},
 		{
-			// The build still can't find the index after a failed recreate, so the next attempt recreates again.
-			name:              "recreate error is retried",
-			buildErrs:         []error{indexNotFoundErr, indexNotFoundErr, indexNotFoundErr, indexNotFoundErr},
-			withRecreate:      true,
-			recreateErr:       errors.New("recreate failed"),
-			wantBuildCalls:    5,
-			wantRecreateCalls: 2,
+			name:            "lost index is created again",
+			buildErrs:       []error{indexNotFoundErr},
+			wantCreateCalls: 2,
+			wantBuildCalls:  2,
 		},
 		{
-			name:           "nil recreate only retries the build",
-			buildErrs:      []error{indexNotFoundErr, indexNotFoundErr, indexNotFoundErr},
-			wantBuildCalls: 4,
+			name:            "create error after a failed build is returned",
+			createErrs:      []error{nil, createErr},
+			buildErrs:       []error{indexNotFoundErr},
+			wantErr:         createErr,
+			wantCreateCalls: 2,
+			wantBuildCalls:  1,
+		},
+		{
+			name:            "build error other than not found is retried",
+			buildErrs:       []error{transientBuildErr},
+			wantCreateCalls: 2,
+			wantBuildCalls:  2,
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Each retry sleeps for real (about 1s, 2s, 4s), so run the cases side by side.
+			// Each retry sleeps for real (about 1s), so run the cases side by side.
 			t.Parallel()
-			store := &buildErrorsN1QLStore{buildErrs: tc.buildErrs}
-			counter := &recreateCounter{err: tc.recreateErr}
-			var recreate func(context.Context) error
-			if tc.withRecreate {
-				recreate = counter.recreate
-			}
+			store := &scriptedN1QLStore{createErrs: tc.createErrs, buildErrs: tc.buildErrs}
 
-			err := BuildDeferredIndexesWithRecreate(TestCtx(t), store, []string{"sg_roles_x1"}, recreate)
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantBuildCalls, store.numBuildCalls())
-			assert.Equal(t, tc.wantRecreateCalls, counter.numCalls())
+			err := CreateAndBuildDeferredIndexes(TestCtx(t), store, testRolesIndex)
+			if tc.wantErr != nil {
+				require.ErrorContains(t, err, tc.wantErr.Error())
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCreateCalls, store.createCalls)
+			assert.Equal(t, tc.wantBuildCalls, store.buildCalls)
 		})
 	}
 }
 
-// TestBuildDeferredIndexesKeyspaceNotFoundDoesNotRecreate checks that a BUILD INDEX error for a missing keyspace, which
-// also contains "not found", doesn't make BuildDeferredIndexesWithRecreate create the indexes again. Each recreate runs
-// the full CREATE INDEX retry loop, which can't succeed on a keyspace that doesn't exist.
-func TestBuildDeferredIndexesKeyspaceNotFoundDoesNotRecreate(t *testing.T) {
-	keyspaceNotFoundErr := errors.New("Keyspace not found in CB datastore: default:bucket.scope.collection")
-	buildErrs := make([]error, 20)
-	for i := range buildErrs {
-		buildErrs[i] = keyspaceNotFoundErr
+// TestCreateAndBuildDeferredIndexesCreatesAllBeforeRetry checks that an error that may clear up on one index doesn't
+// stop the other indexes from being created in the same attempt.
+func TestCreateAndBuildDeferredIndexesCreatesAllBeforeRetry(t *testing.T) {
+	indexes := []IndexDefinition{
+		{Name: "sg_roles_x1", Expression: "roles", Options: &N1qlIndexOptions{DeferBuild: true}},
+		{Name: "sg_access_x1", Expression: "access", Options: &N1qlIndexOptions{DeferBuild: true}},
 	}
-	store := &buildErrorsN1QLStore{buildErrs: buildErrs}
-	counter := &recreateCounter{}
+	store := &scriptedN1QLStore{createErrs: []error{errors.New("Index creation failed")}}
 
-	// The first recreate would come on the 3rd build, at most 4.5s in with the jittered 1s and 2s sleeps.
-	ctx, cancel := context.WithTimeout(TestCtx(t), 6*time.Second)
-	defer cancel()
-	_ = BuildDeferredIndexesWithRecreate(ctx, store, []string{"sg_roles_x1"}, counter.recreate)
-	require.GreaterOrEqual(t, store.numBuildCalls(), buildIndexNotFoundRecreateAfter)
-	assert.Equal(t, 0, counter.numCalls(), "recreate should not be called for a keyspace not found error")
+	require.NoError(t, CreateAndBuildDeferredIndexes(TestCtx(t), store, indexes))
+	// Both indexes in the first attempt, then both again in the second.
+	assert.Equal(t, 4, store.createCalls)
+	assert.Equal(t, 1, store.buildCalls)
 }

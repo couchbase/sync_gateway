@@ -161,11 +161,6 @@ func (c *Collection) DropIndex(ctx context.Context, indexName string) error {
 	return DropIndex(ctx, c, indexName)
 }
 
-// Issues a build command for any deferred sync gateway indexes associated with the bucket.
-func (c *Collection) BuildDeferredIndexes(ctx context.Context, indexSet []string) error {
-	return BuildDeferredIndexes(ctx, c, indexSet)
-}
-
 func (b *GocbV2Bucket) runQuery(scopeName string, statement string, n1qlOptions *gocb.QueryOptions) (*gocb.QueryResult, error) {
 	b.waitForAvailQueryOp()
 
