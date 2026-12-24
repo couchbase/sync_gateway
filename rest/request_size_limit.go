@@ -10,6 +10,7 @@ package rest
 
 import (
 	"compress/gzip"
+	"errors"
 	"io"
 	"net/http"
 	"sync/atomic"
@@ -96,85 +97,55 @@ func newGzipLimitReader(input io.Reader, limit *requestSizeLimit) (io.ReadCloser
 	if err != nil {
 		return nil, err
 	}
-	return &gzipLimitReader{reader: gzipReader, limit: limit}, nil
+	return &gzipRatioReader{reader: newMaxSizeReader(gzipReader, limit), limit: limit}, nil
 }
 
-// gzipLimitReader stops a gzip stream once it decompresses past the limits of its request body.
-type gzipLimitReader struct {
+// gzipRatioReader stops a gzip stream once it decompresses past gzipMaxRatio times the size of its request body.
+type gzipRatioReader struct {
 	reader io.ReadCloser
 	limit  *requestSizeLimit
-	// numBytes counts the bytes read from this gzip layer, which maxSize applies to.
-	numBytes int64
 }
 
-func (g *gzipLimitReader) Read(p []byte) (int, error) {
+func (g *gzipRatioReader) Read(p []byte) (int, error) {
 	if err := g.limit.limitErr(); err != nil {
 		return 0, err
 	}
 	n, err := g.reader.Read(p)
-	// Bytes past a limit are not returned. A caller such as a JSON decoder may use the bytes that come with an error,
-	// and could then finish reading a body that should have been rejected, without ever seeing the error.
-	var limitErr *base.HTTPError
-	if g.limit.maxSize > 0 && g.numBytes+int64(n) > g.limit.maxSize {
-		n = int(g.limit.maxSize - g.numBytes)
-		limitErr = g.limit.tooLargeError()
-	}
-	// The ratio is checked after the read, as decompressing may have read more of the body as sent.
+	// The ratio is checked after the read, as decompressing may have read more of the body as sent. Bytes past the limit
+	// are not returned, because a JSON decoder could use them to finish the document without seeing the error.
 	ratioBudget := max(gzipRatioFreeSize, gzipMaxRatio*g.limit.wire.numBytes) - g.limit.decompressedBytes
 	if int64(n) > ratioBudget {
 		n = int(max(ratioBudget, 0))
-		if limitErr == nil {
-			limitErr = base.HTTPErrorf(http.StatusRequestEntityTooLarge, "Request body decompresses to more than %d times its compressed size", gzipMaxRatio)
-		}
+		err = g.limit.fail(base.HTTPErrorf(http.StatusRequestEntityTooLarge, "Request body decompresses to more than %d times its compressed size", gzipMaxRatio))
 	}
-	g.numBytes += int64(n)
 	g.limit.decompressedBytes += int64(n)
-	if limitErr != nil {
-		return n, g.limit.fail(limitErr)
-	}
 	return n, err
 }
 
-func (g *gzipLimitReader) Close() error {
+func (g *gzipRatioReader) Close() error {
 	return g.reader.Close()
 }
 
-// limitedReadCloser returns an error after maxSize bytes have been read. Unlike io.LimitReader, it tells a body of
-// exactly maxSize bytes apart from a bigger one, and reports the bigger one as an error instead of a silent EOF.
-type limitedReadCloser struct {
-	reader    io.ReadCloser
-	remaining int64
-	limit     *requestSizeLimit
+// maxSizeReader records the error from a http.MaxBytesReader in limit, and returns it as a 413.
+type maxSizeReader struct {
+	io.ReadCloser
+	limit *requestSizeLimit
 }
 
-// newLimitedReadCloser wraps reader so that reading more than limit.maxSize bytes from it fails with a 413 error. A
-// nil reader, or a limit of 0 or less, returns reader unchanged.
-func newLimitedReadCloser(reader io.ReadCloser, limit *requestSizeLimit) io.ReadCloser {
-	if reader == nil || limit == nil || limit.maxSize <= 0 {
+// newMaxSizeReader wraps reader so that reading more than limit.maxSize bytes from it fails with a 413 error. A nil
+// limit, or a maxSize of 0 or less, returns reader unchanged, as http.MaxBytesReader would allow no bytes at all.
+func newMaxSizeReader(reader io.ReadCloser, limit *requestSizeLimit) io.ReadCloser {
+	if limit == nil || limit.maxSize <= 0 {
 		return reader
 	}
-	return &limitedReadCloser{reader: reader, remaining: limit.maxSize, limit: limit}
+	// MaxBytesReader only uses a ResponseWriter that comes straight from net/http, and the handler's is wrapped.
+	return &maxSizeReader{ReadCloser: http.MaxBytesReader(nil, reader, limit.maxSize), limit: limit}
 }
 
-func (l *limitedReadCloser) Read(p []byte) (int, error) {
-	if l.remaining < 0 {
-		return 0, l.limit.tooLargeError()
+func (m *maxSizeReader) Read(p []byte) (int, error) {
+	n, err := m.ReadCloser.Read(p)
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return n, m.limit.fail(m.limit.tooLargeError())
 	}
-	// Ask for one byte more than is left, so that a body of exactly maxSize bytes ends with the reader's own EOF.
-	// Written as len(p)-1 so that a maxSize of math.MaxInt64 doesn't overflow.
-	if int64(len(p))-1 > l.remaining {
-		p = p[:l.remaining+1]
-	}
-	n, err := l.reader.Read(p)
-	if int64(n) > l.remaining {
-		n = int(l.remaining)
-		l.remaining = -1
-		return n, l.limit.fail(l.limit.tooLargeError())
-	}
-	l.remaining -= int64(n)
 	return n, err
-}
-
-func (l *limitedReadCloser) Close() error {
-	return l.reader.Close()
 }

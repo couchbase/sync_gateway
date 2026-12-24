@@ -51,7 +51,7 @@ func newLimitedReaderCounter(body io.ReadCloser, contentEncoding string, maxSize
 		body = http.NoBody
 	}
 	// The body as sent is limited as well, so that draining it for the bytes read stat also stops at the limit.
-	sizeLimit.wire = &wireByteCounter{reader: newLimitedReadCloser(body, sizeLimit)}
+	sizeLimit.wire = &wireByteCounter{reader: newMaxSizeReader(body, sizeLimit)}
 	c := &CountedRequestReader{reader: sizeLimit.wire, wire: sizeLimit.wire, sizeLimit: sizeLimit}
 	switch contentEncoding {
 	case "":

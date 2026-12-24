@@ -239,11 +239,11 @@ func TestRequestSizeLimitAuthFailedGzipNotDecompressed(t *testing.T) {
 	base.RequireWaitForStat(t, rt.GetDatabase().DbStats.DatabaseStats.PublicRestBytesRead.Value, int64(len(compressed)))
 }
 
-func TestLimitedReadCloser(t *testing.T) {
+func TestMaxSizeReader(t *testing.T) {
 	const maxSize = 10
 	read := func(t *testing.T, length int) ([]byte, error) {
 		limit := &requestSizeLimit{maxSize: maxSize}
-		data, err := io.ReadAll(newLimitedReadCloser(io.NopCloser(bytes.NewReader(make([]byte, length))), limit))
+		data, err := io.ReadAll(newMaxSizeReader(io.NopCloser(bytes.NewReader(make([]byte, length))), limit))
 		assert.Equal(t, err != nil, limit.limitErr() != nil)
 		return data, err
 	}
@@ -258,14 +258,14 @@ func TestLimitedReadCloser(t *testing.T) {
 	assert.Len(t, data, maxSize)
 
 	// The largest limit the config accepts reads the whole body.
-	data, err = io.ReadAll(newLimitedReadCloser(io.NopCloser(strings.NewReader(`{"a":1}`)), &requestSizeLimit{maxSize: math.MaxInt64}))
+	data, err = io.ReadAll(newMaxSizeReader(io.NopCloser(strings.NewReader(`{"a":1}`)), &requestSizeLimit{maxSize: math.MaxInt64}))
 	require.NoError(t, err)
 	assert.Equal(t, `{"a":1}`, string(data))
 
 	// A limit of 0 or less, or no limit, leaves the reader as it is.
 	reader := io.NopCloser(bytes.NewReader(nil))
-	assert.Equal(t, reader, newLimitedReadCloser(reader, &requestSizeLimit{maxSize: 0}))
-	assert.Equal(t, reader, newLimitedReadCloser(reader, nil))
+	assert.Equal(t, reader, newMaxSizeReader(reader, &requestSizeLimit{maxSize: 0}))
+	assert.Equal(t, reader, newMaxSizeReader(reader, nil))
 }
 
 func TestMaxRequestSizeValidation(t *testing.T) {
