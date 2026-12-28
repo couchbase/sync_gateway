@@ -3966,6 +3966,160 @@ func TestActiveReplicatorPullOneshot(t *testing.T) {
 	})
 }
 
+// TestActiveReplicatorPullRejectedSubChanges makes sure that a pull whose subChanges request is rejected as invalid stops
+// with an error. The connection stays open after a rejection, so nothing else would show that no changes will be sent.
+func TestActiveReplicatorPullRejectedSubChanges(t *testing.T) {
+	base.RequireNumTestBuckets(t, 2)
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyReplicate, base.KeySync, base.KeySyncMsg)
+
+	sgrRunner := rest.NewSGRTestRunner(t)
+	sgrRunner.Run(func(t *testing.T) {
+		peers := sgrRunner.SetupSGRPeers(t)
+		activeRT, passiveRT := peers.ActiveRT, peers.PassiveRT
+		ctx := activeRT.Context()
+
+		for _, testCase := range []struct {
+			name       string
+			direction  db.ActiveReplicatorDirection
+			continuous bool
+		}{
+			{name: "one-shot", direction: db.ActiveReplicatorTypePull},
+			{name: "continuous", direction: db.ActiveReplicatorTypePull, continuous: true},
+			{name: "pushAndPull", direction: db.ActiveReplicatorTypePushAndPull, continuous: true},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				ar, err := db.NewActiveReplicator(ctx, &db.ActiveReplicatorConfig{
+					ID:                     sgtest.SafeDocumentName(t, t.Name()),
+					Direction:              testCase.direction,
+					RemoteDBURL:            userDBURL(passiveRT, "alice"),
+					ActiveDB:               &db.Database{DatabaseContext: activeRT.GetDatabase()},
+					Continuous:             testCase.continuous,
+					Filter:                 base.ByChannelFilter, // rejected because there are no channels
+					ChangesBatchSize:       200,
+					ReplicationStatsMap:    dbReplicatorStats(t, activeRT.GetDatabase()),
+					CollectionsEnabled:     !activeRT.GetDatabase().OnlyDefaultCollection(),
+					SupportedBLIPProtocols: sgrRunner.SupportedSubprotocols,
+				})
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, ar.Stop()) }()
+
+				const rejection = "Missing 'channels' filter parameter"
+				require.ErrorContains(t, ar.Start(ctx), rejection)
+				status := ar.Pull.GetStatus()
+				require.Equal(t, db.ReplicationStateError, status.Status)
+				require.Contains(t, status.ErrorMessage, rejection)
+
+				// Only the pull's connection is closed, a push has nothing to do with the rejected request.
+				activeConnections := passiveRT.GetDatabase().DbStats.Database().NumReplicationsActive
+				if testCase.direction == db.ActiveReplicatorTypePull {
+					base.RequireWaitForStat(t, activeConnections.Value, 0)
+					return
+				}
+				base.RequireWaitForStat(t, activeConnections.Value, 1)
+				require.Contains(t, ar.GetStatus(ctx).ErrorMessage, rejection)
+				docID := sgtest.SafeDocumentName(t, t.Name())
+				version := activeRT.PutDoc(docID, `{"channels":["alice"]}`)
+				sgrRunner.WaitForDocReplicated(docID, activeRT, passiveRT, version)
+			})
+		}
+	})
+}
+
+// TestActiveReplicatorPullRetriesUnavailableSubChanges makes sure that a pull reconnects when its subChanges request fails
+// for a reason that can go away.
+func TestActiveReplicatorPullRetriesUnavailableSubChanges(t *testing.T) {
+	base.RequireNumTestBuckets(t, 2)
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyReplicate, base.KeySync, base.KeySyncMsg)
+
+	sgrRunner := rest.NewSGRTestRunner(t)
+	sgrRunner.Run(func(t *testing.T) {
+		peers := sgrRunner.SetupSGRPeers(t)
+		activeRT, passiveRT := peers.ActiveRT, peers.PassiveRT
+		ctx := activeRT.Context()
+
+		docID := sgtest.SafeDocumentName(t, t.Name())
+		version := passiveRT.PutDoc(docID, `{"channels":["alice"]}`)
+		passiveRT.WaitForPendingChanges()
+
+		// Fail the requestPlus sequence lookup by replacing the sequence counter with something that isn't a number.
+		passiveDB := passiveRT.GetDatabase()
+		passiveDB.Options.ChangesRequestPlus = true
+		seqKey := passiveDB.MetadataKeys.SyncSeqKey()
+		counter, _, err := passiveDB.MetadataStore.GetRaw(passiveRT.Context(), seqKey)
+		require.NoError(t, err)
+		require.NoError(t, passiveDB.MetadataStore.SetRaw(passiveRT.Context(), seqKey, 0, nil, []byte(`"not a number"`)))
+
+		ar, err := db.NewActiveReplicator(ctx, &db.ActiveReplicatorConfig{
+			ID:                       sgtest.SafeDocumentName(t, t.Name()),
+			Direction:                db.ActiveReplicatorTypePull,
+			RemoteDBURL:              userDBURL(passiveRT, "alice"),
+			ActiveDB:                 &db.Database{DatabaseContext: activeRT.GetDatabase()},
+			ChangesBatchSize:         200,
+			InitialReconnectInterval: 10 * time.Millisecond,
+			MaxReconnectInterval:     50 * time.Millisecond,
+			ReplicationStatsMap:      dbReplicatorStats(t, activeRT.GetDatabase()),
+			CollectionsEnabled:       !activeRT.GetDatabase().OnlyDefaultCollection(),
+			SupportedBLIPProtocols:   sgrRunner.SupportedSubprotocols,
+		})
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, ar.Stop()) }()
+
+		const failure = "Unable to retrieve current sequence"
+		require.ErrorContains(t, ar.Start(ctx), failure)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			status := ar.GetStatus(ctx)
+			assert.Equal(c, db.ReplicationStateReconnecting, status.Status)
+			assert.Contains(c, status.ErrorMessage, failure)
+		}, 10*time.Second, 5*time.Millisecond)
+
+		require.NoError(t, passiveDB.MetadataStore.SetRaw(passiveRT.Context(), seqKey, 0, nil, counter))
+		sgrRunner.WaitForDocReplicated(docID, passiveRT, activeRT, version)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Equal(c, db.ReplicationStateStopped, ar.GetStatus(ctx).Status)
+		}, 10*time.Second, 10*time.Millisecond)
+	})
+}
+
+// TestUpsertReplicationEmptyChannelFilter makes sure that a pull can't be configured with a channel filter that has no
+// channels, which the remote would reject. A push treats the same filter as unset.
+func TestUpsertReplicationEmptyChannelFilter(t *testing.T) {
+	rt := rest.NewRestTester(t, nil)
+	defer rt.Close()
+
+	const noChannels = `{"channels": []}`
+	for i, testCase := range []struct {
+		name           string
+		direction      db.ActiveReplicatorDirection
+		queryParams    string
+		expectedStatus int
+	}{
+		{name: "pull", direction: db.ActiveReplicatorTypePull, queryParams: noChannels, expectedStatus: http.StatusBadRequest},
+		{name: "pull channel array", direction: db.ActiveReplicatorTypePull, queryParams: `[]`, expectedStatus: http.StatusBadRequest},
+		{name: "pull without channels key", direction: db.ActiveReplicatorTypePull, queryParams: `{}`, expectedStatus: http.StatusBadRequest},
+		{name: "pushAndPull", direction: db.ActiveReplicatorTypePushAndPull, queryParams: noChannels, expectedStatus: http.StatusBadRequest},
+		{name: "pull with one empty collection", direction: db.ActiveReplicatorTypePull, queryParams: `{"collections_channels": {"s.c1": ["A"], "s.c2": []}}`, expectedStatus: http.StatusBadRequest},
+		{name: "pull with channels for each collection", direction: db.ActiveReplicatorTypePull, queryParams: `{"collections_channels": {"s.c1": ["A"], "s.c2": ["B"]}}`, expectedStatus: http.StatusCreated},
+		{name: "pull with channels", direction: db.ActiveReplicatorTypePull, queryParams: `{"channels": ["A"]}`, expectedStatus: http.StatusCreated},
+		{name: "push", direction: db.ActiveReplicatorTypePush, queryParams: noChannels, expectedStatus: http.StatusCreated},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			resp := rt.SendAdminRequest(http.MethodPut, fmt.Sprintf("/{{.db}}/_replication/repl%d", i), fmt.Sprintf(`{
+				"remote": "http://remote:4984/db",
+				"direction": %q,
+				"initial_state": "stopped",
+				"collections_enabled": true,
+				"collections_local": ["s.c1", "s.c2"],
+				"filter": "sync_gateway/bychannel",
+				"query_params": %s
+			}`, testCase.direction, testCase.queryParams))
+			rest.RequireStatus(t, resp, testCase.expectedStatus)
+			if testCase.expectedStatus == http.StatusBadRequest {
+				require.Contains(t, resp.Body.String(), "requires at least one channel")
+			}
+		})
+	}
+}
+
 // TestActiveReplicatorPushBasic:
 //   - Starts 2 RestTesters, one active, and one passive.
 //   - Creates a document on rt1 which can be pushed by the replicator.
