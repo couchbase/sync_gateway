@@ -66,15 +66,6 @@ func (c *Collection) BucketName() string {
 	return c.Bucket.GetName()
 }
 
-func (c *Collection) indexManager() *indexManager {
-	return &indexManager{
-		bucketName:     c.BucketName(),
-		collectionName: c.CollectionName(),
-		scopeName:      c.ScopeName(),
-		collection:     c.Collection.QueryIndexes(),
-	}
-}
-
 // IndexMetaKeyspaceID returns the value of keyspace_id for the system:indexes table for the collection.
 func (c *Collection) IndexMetaKeyspaceID() string {
 	return IndexMetaKeyspaceID(c.BucketName(), c.ScopeName(), c.CollectionName())
@@ -142,14 +133,7 @@ func (c *Collection) CreatePrimaryIndex(ctx context.Context, indexName string, o
 
 // WaitForIndexesOnline takes set of indexes and watches them till they're online.
 func (c *Collection) WaitForIndexesOnline(ctx context.Context, indexNames []string, option WaitForIndexesOnlineOption) error {
-	// CBS omits _system scope indexes from system:indexes (used by the gocb CollectionQueryIndexManager
-	// backing indexManager.GetAllIndexes), so for system-scope collections we must use
-	// WaitForSystemCollectionIndexesOnline which queries system:all_indexes instead.
-	if c.ScopeName() == SystemScope {
-		return WaitForSystemCollectionIndexesOnline(ctx, c, c.ScopeName(), c.CollectionName(), indexNames, option)
-	}
-	keyspace := strings.Join([]string{c.BucketName(), c.ScopeName(), c.CollectionName()}, ".")
-	return WaitForIndexesOnline(ctx, keyspace, c.indexManager(), indexNames, option)
+	return WaitForIndexesOnline(ctx, c, indexNames, option)
 }
 
 func (c *Collection) GetIndexMeta(ctx context.Context, indexName string) (exists bool, meta *IndexMeta, err error) {
@@ -216,8 +200,8 @@ func (c *Collection) IsErrNoResults(err error) bool {
 	return errors.Is(err, gocb.ErrNoResult)
 }
 
-func (c *Collection) GetIndexes() (indexes []string, err error) {
-	return GetAllIndexes(c.indexManager())
+func (c *Collection) GetIndexes(ctx context.Context) (indexes []string, err error) {
+	return getIndexNames(ctx, c)
 }
 
 // waitUntilQueryServiceReady will wait for the specified duration until the query service is available.

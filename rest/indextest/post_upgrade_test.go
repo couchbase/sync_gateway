@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/db"
 	"github.com/couchbase/sync_gateway/rest"
+	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
 )
 
@@ -145,6 +147,47 @@ func TestPostUpgrade(t *testing.T) {
 				Preview: preview,
 			}, output)
 
+		})
+	}
+}
+
+// TestPostUpgradeSystemMetadataCollection ensures that only obsolete indexes are removed from the system collection.
+func TestPostUpgradeSystemMetadataCollection(t *testing.T) {
+	base.TestRequiresN1QL(t)
+	for _, useDefaultCollection := range []bool{true, false} {
+		t.Run("useDefaultCollection="+strconv.FormatBool(useDefaultCollection), func(t *testing.T) {
+			ctx := base.TestCtx(t)
+			bucket := base.GetTestBucket(t)
+			defer bucket.Close(ctx)
+			metadataStore, ok := base.AsN1QLStore(bucket.GetMobileSystemDataStore())
+			require.True(t, ok)
+
+			rt := rest.NewRestTester(t, &rest.RestTesterConfig{
+				PersistentConfig:                 true,
+				CustomTestBucket:                 bucket.NoCloseClone(),
+				UseSystemScopeMetadataCollection: new(true),
+			})
+			defer rt.Close()
+			dbConfig := rt.NewDbConfig()
+			if useDefaultCollection {
+				dbConfig.Scopes = nil
+			}
+			rest.RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
+			require.NoError(t, metadataStore.CreateIndex(ctx, "sg_users_1", "val", "", &base.N1qlIndexOptions{}))
+			// the database uses the users and roles indexes, so the legacy index is obsolete
+			require.NoError(t, metadataStore.CreateIndex(ctx, "sg_syncDocs_x1", "val", "", &base.N1qlIndexOptions{}))
+
+			resp := rt.SendAdminRequest(http.MethodPost, "/_post_upgrade", "")
+			rest.RequireStatus(t, resp, http.StatusOK)
+			var output rest.PostUpgradeResponse
+			require.NoError(t, base.JSONUnmarshal(resp.BodyBytes(), &output))
+			require.Equal(t, []string{"`_system`.`_mobile`.sg_syncDocs_x1", "`_system`.`_mobile`.sg_users_1"}, output.Result["db"].RemovedIndexes)
+
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				indexes, err := metadataStore.GetIndexes(ctx)
+				assert.NoError(c, err)
+				assert.ElementsMatch(c, []string{"sg_users_x1", "sg_roles_x1"}, indexes)
+			}, 30*time.Second, 100*time.Millisecond)
 		})
 	}
 }

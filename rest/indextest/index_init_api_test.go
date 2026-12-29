@@ -193,26 +193,29 @@ func TestChangeIndexPartitions(t *testing.T) {
 // requireNumSGIndexPartitions ensures that the number of partitions for SG indexes is as expected. Some indexes aren't partitioned.
 func assertNumSGIndexPartitions(t testing.TB, database *db.DatabaseContext) {
 	t.Helper()
+	ctx := base.TestCtx(t)
 	gocbBucket, err := base.AsGocbV2Bucket(database.Bucket)
 	require.NoError(t, err)
 	re := regexp.MustCompile(`sg_(?:allDocs|channels)_x1(?:_p(\d+))?$`)
 	for _, dsName := range []sgbucket.DataStoreName{db.GetSingleDatabaseCollection(t, database).GetCollectionDatastore(), database.MetadataStore} {
-		allIndexes, err := gocbBucket.GetCluster().Bucket(gocbBucket.BucketName()).Scope(dsName.ScopeName()).Collection(dsName.CollectionName()).QueryIndexes().GetAllIndexes(nil)
+		dataStore, err := database.Bucket.NamedDataStore(ctx, dsName)
 		require.NoError(t, err)
-		require.Greaterf(t, len(allIndexes), 0, "expected at least one index for datastore %s", dsName)
-		for _, index := range allIndexes {
+		n1qlStore, ok := base.AsN1QLStore(dataStore)
+		require.True(t, ok)
+		indexNames, err := n1qlStore.GetIndexes(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, indexNames, "expected at least one index for datastore %s.%s", dsName.ScopeName(), dsName.CollectionName())
+		for _, indexName := range indexNames {
 			// only two SG indexes are partitioned currently
-			partitionsFromNameStrs := re.FindStringSubmatch(index.Name)
+			partitionsFromNameStrs := re.FindStringSubmatch(indexName)
 			if len(partitionsFromNameStrs) > 1 && partitionsFromNameStrs[1] != "" {
 				expectedPartitionsFromName, err := strconv.ParseInt(partitionsFromNameStrs[1], 10, 64)
 				require.NoError(t, err)
-				require.Greaterf(t, int(expectedPartitionsFromName), 1, "expected at least one partition for %s", index.Name)
-				assert.NotEqualf(t, "", index.Partition, "expected partition clause for %s", index.Name)
-				assert.Equal(t, int(expectedPartitionsFromName), int(db.GetIndexPartitionCount(t, gocbBucket, dsName, index.Name)))
+				require.Greaterf(t, int(expectedPartitionsFromName), 1, "expected at least one partition for %s", indexName)
+				assert.Equal(t, int(expectedPartitionsFromName), int(db.GetIndexPartitionCount(t, gocbBucket, dsName, indexName)))
 			} else {
-				assert.Equal(t, "", index.Partition)
-				assert.True(t, strings.HasSuffix(index.Name, "_x1"), "expected no partitions for %+v", index)
-				assert.Equal(t, 1, int(db.GetIndexPartitionCount(t, gocbBucket, dsName, index.Name)))
+				assert.True(t, strings.HasSuffix(indexName, "_x1"), "expected no partitions for %s", indexName)
+				assert.Equal(t, 1, int(db.GetIndexPartitionCount(t, gocbBucket, dsName, indexName)))
 			}
 		}
 	}
@@ -379,7 +382,7 @@ func TestChangeIndexSeparatePrincipalIndexes(t *testing.T) {
 	syncDocsIdx := "sg_syncDocs" + indexNameSuffix
 
 	// prior to database creation, there should be only syncDocs
-	indexes, err := n1qlStore.GetIndexes()
+	indexes, err := n1qlStore.GetIndexes(ctx)
 	require.NoError(t, err)
 	require.Contains(t, indexes, syncDocsIdx)
 	require.NotContains(t, indexes, userIdx)
@@ -390,7 +393,7 @@ func TestChangeIndexSeparatePrincipalIndexes(t *testing.T) {
 	require.True(t, rt.GetDatabase().UseLegacySyncDocsIndex())
 
 	// after database creation, there should be only syncDocs
-	indexes, err = n1qlStore.GetIndexes()
+	indexes, err = n1qlStore.GetIndexes(ctx)
 	require.NoError(t, err)
 	require.Contains(t, indexes, syncDocsIdx)
 	require.NotContains(t, indexes, userIdx)
@@ -398,7 +401,7 @@ func TestChangeIndexSeparatePrincipalIndexes(t *testing.T) {
 
 	// this call should not create new indexes
 	runIndexInit(rt, `{"create_separate_principal_indexes":false}`)
-	indexes, err = n1qlStore.GetIndexes()
+	indexes, err = n1qlStore.GetIndexes(ctx)
 	require.NoError(t, err)
 	require.NotContains(t, indexes, userIdx)
 	require.NotContains(t, indexes, roleIdx)
@@ -406,7 +409,7 @@ func TestChangeIndexSeparatePrincipalIndexes(t *testing.T) {
 
 	// this should create new indexes
 	runIndexInit(rt, `{"create_separate_principal_indexes":true}`)
-	indexes, err = n1qlStore.GetIndexes()
+	indexes, err = n1qlStore.GetIndexes(ctx)
 	require.NoError(t, err)
 	require.Contains(t, indexes, syncDocsIdx)
 	require.Contains(t, indexes, userIdx)

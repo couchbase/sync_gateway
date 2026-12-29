@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	sgbucket "github.com/couchbase/sg-bucket"
 	"github.com/couchbase/sync_gateway/testing/assert"
@@ -189,30 +190,81 @@ func TestN1qlFilterExpression(t *testing.T) {
 
 }
 
-// Test index state retrieval
+// TestIndexMeta tests listing indexes and retrieving their state, on each type of collection.
 func TestIndexMeta(t *testing.T) {
+	TestRequiresN1QL(t)
 	ctx := TestCtx(t)
-	n1qlStore := getN1QLStore(t)
+	bucket := GetTestBucket(t)
+	defer bucket.Close(ctx)
 
-	// Check index state pre-creation
-	exists, _, err := n1qlStore.GetIndexMeta(ctx, "testIndex_value")
-	require.NoError(t, err, "Error getting meta for non-existent index")
-	require.False(t, exists)
+	defaultStore, ok := AsN1QLStore(bucket.DefaultDataStore(ctx))
+	require.True(t, ok)
 
-	indexExpression := "val"
-	err = n1qlStore.CreateIndex(ctx, "testIndex_value", indexExpression, "", testN1qlOptions)
-	if err != nil {
-		t.Fatalf("Error creating index: %s", err)
+	// get this before creating another collection, which GetSingleDataStore could return instead
+	singleDataStore := bucket.GetSingleDataStore()
+
+	// system:indexes has the same keyspace_id for this collection and the default collection
+	bucketNamedCollection := NewScopeAndCollectionName(DefaultScope, bucket.GetName())
+	require.NoError(t, bucket.CreateDataStore(ctx, bucketNamedCollection))
+	defer func() { assert.NoError(t, bucket.DropDataStore(ctx, bucketNamedCollection)) }()
+	bucketNamedDataStore, err := bucket.NamedDataStore(ctx, bucketNamedCollection)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name      string
+		dataStore DataStore
+	}{
+		{
+			name:      "single collection",
+			dataStore: singleDataStore,
+		},
+		{
+			name:      "mobile system collection",
+			dataStore: bucket.GetMobileSystemDataStore(),
+		},
+		{
+			name:      "collection with same name as bucket",
+			dataStore: bucketNamedDataStore,
+		},
 	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			n1qlStore, ok := AsN1QLStore(testCase.dataStore)
+			require.True(t, ok)
 
-	readyErr := n1qlStore.WaitForIndexesOnline(ctx, []string{"testIndex_value"}, WaitForIndexesDefault)
-	require.NoError(t, readyErr, "Error validating index online")
+			const indexName = "testIndex_value"
 
-	// Check index state post-creation
-	exists, meta, err := n1qlStore.GetIndexMeta(ctx, "testIndex_value")
-	require.NoError(t, err, "Error retrieving index state")
-	assert.True(t, exists)
-	assert.Equal(t, IndexStateOnline, meta.State)
+			// Check index state pre-creation
+			exists, _, err := n1qlStore.GetIndexMeta(ctx, indexName)
+			require.NoError(t, err, "Error getting meta for non-existent index")
+			require.False(t, exists)
+			indexes, err := n1qlStore.GetIndexes(ctx)
+			require.NoError(t, err)
+			require.NotContains(t, indexes, indexName)
+
+			// the index service rejects new indexes while it rebalances, which can happen as the bucket pool creates buckets
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.NoError(c, n1qlStore.CreateIndexIfNotExists(ctx, indexName, "val", "", testN1qlOptions))
+			}, time.Minute, 500*time.Millisecond)
+			defer func() { assert.NoError(t, n1qlStore.DropIndex(ctx, indexName)) }()
+			require.NoError(t, n1qlStore.WaitForIndexesOnline(ctx, []string{indexName}, WaitForIndexesDefault))
+
+			// Check index state post-creation
+			exists, meta, err := n1qlStore.GetIndexMeta(ctx, indexName)
+			require.NoError(t, err, "Error retrieving index state")
+			require.True(t, exists)
+			assert.Equal(t, IndexStateOnline, meta.State)
+			indexes, err = n1qlStore.GetIndexes(ctx)
+			require.NoError(t, err)
+			require.Contains(t, indexes, indexName)
+
+			if !IsDefaultCollection(testCase.dataStore.ScopeName(), testCase.dataStore.CollectionName()) {
+				defaultIndexes, err := defaultStore.GetIndexes(ctx)
+				require.NoError(t, err)
+				require.NotContains(t, defaultIndexes, indexName)
+			}
+		})
+	}
 }
 
 // Ensure that n1ql query errors are handled and returned (and don't result in panic etc)

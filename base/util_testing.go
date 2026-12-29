@@ -363,7 +363,7 @@ func (t TestAuthenticator) GetCredentials() (username, password, bucketname stri
 func DropAllIndexes(ctx context.Context, n1QLStore N1QLStore) error {
 
 	// Retrieve all indexes on the bucket/collection
-	indexes, err := n1QLStore.GetIndexes()
+	indexes, err := n1QLStore.GetIndexes(ctx)
 	if err != nil {
 		return err
 	}
@@ -408,7 +408,7 @@ func DropAllIndexes(ctx context.Context, n1QLStore N1QLStore) error {
 	// DROP INDEX is asynchronous, but generally quick. Wait for all indexes to disappear as part of the test harness.
 	err, _ = RetryLoop(ctx, "Waiting for no indexes on the bucket", func() (shouldRetry bool, err error, _ any) {
 		// Retrieve all indexes on the bucket/collection
-		indexes, err = n1QLStore.GetIndexes()
+		indexes, err = n1QLStore.GetIndexes(ctx)
 		if err != nil {
 			return false, err, nil
 		}
@@ -1049,6 +1049,13 @@ func RequireXattrNotFound(t testing.TB, dataStore sgbucket.DataStore, docID stri
 // underGoTest returns true if the tests are being run via 'go test'
 func underGoTest() bool {
 	return testing.Testing()
+}
+
+// TestRequiresN1QL skips a test if N1QL is not available, which is the case for rosmar or when SG_TEST_USE_GSI=false.
+func TestRequiresN1QL(t testing.TB) {
+	if TestsDisableGSI() {
+		t.Skip("Skipping test - requires N1QL on Couchbase Server")
+	}
 }
 
 // TestRequiresViews skips a test if the backing bucket doesn't support views.
