@@ -1954,8 +1954,6 @@ func TestTimestampsPurgeSequenceBeforeStartIgnoresRolledBackEntries(t *testing.T
 		"the fresh removal of channel A must stay in the channel set: %+v", stored.ChannelSet)
 }
 
-// TestTimestampsRollbackWhileRunningKeepsNewRemoval makes sure that a write on a running node does not compact the
-// channel removal that it creates, when the sequence counter rolled back below the entries in the in-memory array.
 // TestTimestampsRollbackWhileRunningKeepsNewUserRevocation makes sure that a user load does not compact a revocation
 // made after the sequence counter rolled back below the purge sequence.
 func TestTimestampsRollbackWhileRunningKeepsNewUserRevocation(t *testing.T) {
@@ -2010,6 +2008,8 @@ func TestTimestampsRollbackWhileRunningKeepsNewUserRevocation(t *testing.T) {
 	assert.Less(t, historyA.Entries[0].EndSeq, uint64(rolledBackSeq), "precondition: the revocation of A must be below the rolled back entry")
 }
 
+// TestTimestampsRollbackWhileRunningKeepsNewRemoval makes sure that a write on a running node does not compact the
+// channel removal that it creates, when the sequence counter rolled back below the entries in the in-memory array.
 func TestTimestampsRollbackWhileRunningKeepsNewRemoval(t *testing.T) {
 	purgeInterval := time.Duration(NumTimestampsEntries) * time.Hour
 	db, ctx := setupTimestampsTestDB(t, base.GetTestBucket(t), DatabaseContextOptions{
