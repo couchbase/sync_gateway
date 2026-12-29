@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/couchbase/go-blip"
@@ -37,6 +38,8 @@ type SubChangesRequest struct {
 	Revocations    bool       // Revocations is set to `true` if the requester wants to be send revocation messages (optional)
 	clientType     clientType // Can be set to SGR2 to apply ISGR-specific behaviour
 	CollectionIdx  *int       // If set, specifies the collection index of the replicator for this message
+
+	msg *blip.Message
 }
 
 var _ blipMessageSender = &SubChangesRequest{}
@@ -50,7 +53,34 @@ func (rq *SubChangesRequest) Send(ctx context.Context, s *blip.Sender) error {
 		return fmt.Errorf("closed blip sender")
 	}
 
+	rq.msg = r
+
 	return nil
+}
+
+// Response waits for the recipient to accept or reject the request. The error for a rejected request is a base.HTTPError if
+// the recipient gave an HTTP status.
+func (rq *SubChangesRequest) Response() error {
+	if rq.msg == nil {
+		return fmt.Errorf("SubChangesRequest has not been sent")
+	}
+
+	respMsg := rq.msg.Response()
+
+	respBody, err := respMsg.Body()
+	if err != nil {
+		return err
+	}
+
+	if respMsg.Type() == blip.ResponseType {
+		return nil
+	}
+	if errorDomainIsHTTP(respMsg) {
+		if status, err := strconv.Atoi(respMsg.Properties[BlipErrorCode]); err == nil {
+			return base.HTTPErrorf(status, "subChanges request rejected: %s", respBody)
+		}
+	}
+	return fmt.Errorf("unexpected error response to subChanges: %s", respBody)
 }
 
 func (rq *SubChangesRequest) marshalBLIPRequest(ctx context.Context) (*blip.Message, error) {

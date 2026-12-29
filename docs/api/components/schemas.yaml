@@ -875,6 +875,7 @@ Replication:
           "channels":["chanUser1"]
         },
         ```
+        A pull replication that uses this filter must have at least one channel.
       type: array
       items:
         type: string

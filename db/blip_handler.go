@@ -285,6 +285,15 @@ func (bh *blipHandler) handleSubChanges(rq *blip.Message) error {
 		return fmt.Errorf("blipHandler for %s already has an outstanding subChanges. Cannot open another one", collectionStr)
 	}
 
+	// The changes goroutine releases activeSubChanges when the feed ends. If the request is rejected before that goroutine
+	// starts, release it here so that the client can send a corrected request on the same connection.
+	feedStarted := false
+	defer func() {
+		if !feedStarted {
+			collectionCtx.activeSubChanges.Set(false)
+		}
+	}()
+
 	// Create ctx if it has been cancelled
 	if collectionCtx.changesCtx.Err() != nil {
 		collectionCtx.changesCtx, collectionCtx.changesCtxCancel = context.WithCancelCause(bh.loggingCtx)
@@ -335,6 +344,7 @@ func (bh *blipHandler) handleSubChanges(rq *blip.Message) error {
 	bh.collectionCtx.sendReplacementRevs = subChangesParams.sendReplacementRevs()
 
 	// Start asynchronous changes goroutine
+	feedStarted = true
 	go func() {
 		defer func() {
 			if panicked := recover(); panicked != nil {

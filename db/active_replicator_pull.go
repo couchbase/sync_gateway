@@ -12,6 +12,9 @@ package db
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/http"
 
 	"github.com/couchbase/sync_gateway/base"
 )
@@ -87,15 +90,16 @@ func (apr *ActivePullReplicator) _startPullNonCollection() error {
 
 	since := apr.defaultCollection.Checkpointer.lastCheckpointSeq.String()
 
-	if err := apr._subChanges(nil, since); err != nil {
+	subChangesRequest, err := apr._sendSubChanges(nil, since)
+	if err != nil {
 		return err
 	}
-
-	return nil
+	return waitForSubChangesResponse(subChangesRequest)
 }
 
-func (apr *ActivePullReplicator) _subChanges(collectionIdx *int, since string) error {
-	subChangesRequest := SubChangesRequest{
+// _sendSubChanges asks the remote to start sending changes. Use waitForSubChangesResponse to find out whether it agreed to.
+func (apr *ActivePullReplicator) _sendSubChanges(collectionIdx *int, since string) (*SubChangesRequest, error) {
+	subChangesRequest := &SubChangesRequest{
 		Continuous:     apr.config.Continuous,
 		Batch:          apr.config.ChangesBatchSize,
 		Since:          since,
@@ -107,7 +111,21 @@ func (apr *ActivePullReplicator) _subChanges(collectionIdx *int, since string) e
 		Revocations:    apr.config.PurgeOnRemoval,
 		CollectionIdx:  collectionIdx,
 	}
-	return subChangesRequest.Send(apr.ctx, apr.blipSender)
+	if err := subChangesRequest.Send(apr.ctx, apr.blipSender); err != nil {
+		return nil, err
+	}
+	return subChangesRequest, nil
+}
+
+// waitForSubChangesResponse returns an error if the remote rejected the request. The remote keeps the connection open after
+// a rejection, so an ignored error would leave a replication that looks healthy and never receives any changes.
+func waitForSubChangesResponse(subChangesRequest *SubChangesRequest) error {
+	err := subChangesRequest.Response()
+	if httpErr, ok := errors.AsType[*base.HTTPError](err); ok && httpErr.Status == http.StatusBadRequest {
+		// The same request would be rejected again after a reconnect.
+		return fmt.Errorf("%w: %w", fatalReplicatorConnectError, err)
+	}
+	return err
 }
 
 // Complete gracefully shuts down a replication, waiting for all in-flight revisions to be processed

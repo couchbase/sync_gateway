@@ -1987,6 +1987,342 @@ func TestMultipleOutstandingChangesSubscriptions(t *testing.T) {
 	base.RequireWaitForStat(t, pullStats.NumPullReplActiveContinuous.Value, 0)
 }
 
+// TestSubChangesRetryAfterRejectedRequest makes sure that a subChanges request rejected as invalid doesn't count as the
+// collection's active subscription, so that a client can send a corrected request on the same connection.
+func TestSubChangesRetryAfterRejectedRequest(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg)
+
+	testCases := []struct {
+		name          string
+		properties    blip.Properties
+		body          string
+		expectedError string
+	}{
+		{
+			name:          "unknown filter",
+			properties:    blip.Properties{db.SubChangesContinuous: "true", db.SubChangesFilter: "unknown"},
+			expectedError: "Unknown filter",
+		},
+		{
+			name:          "channel filter with no channels",
+			properties:    blip.Properties{db.SubChangesContinuous: "true", db.SubChangesFilter: base.ByChannelFilter},
+			expectedError: "Missing 'channels' filter parameter",
+		},
+		{
+			name:          "docIDs with continuous",
+			properties:    blip.Properties{db.SubChangesContinuous: "true"},
+			body:          `{"docIDs": ["doc1"]}`,
+			expectedError: "DocIDs filter not supported for continuous subChanges",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			bt := NewBlipTester(t)
+			defer bt.Close()
+
+			rejected := bt.newRequest()
+			rejected.SetProfile(db.MessageSubChanges)
+			maps.Copy(rejected.Properties, testCase.properties)
+			if testCase.body != "" {
+				rejected.SetBody([]byte(testCase.body))
+			}
+			bt.Send(rejected)
+			body, err := rejected.Response().Body()
+			require.NoError(t, err)
+			require.Equal(t, "400", rejected.Response().Properties[db.BlipErrorCode], "resp: %s", body)
+			require.Contains(t, string(body), testCase.expectedError)
+
+			// Nothing was subscribed above, so a valid request must be accepted.
+			retry := bt.newRequest()
+			retry.SetProfile(db.MessageSubChanges)
+			retry.Properties[db.SubChangesContinuous] = "true"
+			bt.Send(retry)
+			body, err = retry.Response().Body()
+			require.NoError(t, err)
+			require.Empty(t, retry.Response().Properties[db.BlipErrorCode], "resp: %s", body)
+		})
+	}
+}
+
+// subChangesTestClient sends subChanges requests on one connection and records the docs that the resulting feeds send.
+type subChangesTestClient struct {
+	*BlipTester
+	lock sync.Mutex
+	docs map[string][]string // doc IDs received, in order, by collection property
+}
+
+func newSubChangesTestClient(rt *RestTester) *subChangesTestClient {
+	c := &subChangesTestClient{BlipTester: NewBlipTesterFromSpecWithRT(rt, nil), docs: map[string][]string{}}
+	c.blipContext.HandlerForProfile[db.MessageChanges] = func(rq *blip.Message) {
+		var changes [][]any
+		if body, err := rq.Body(); assert.NoError(rt.TB(), err) && len(body) > 0 {
+			assert.NoError(rt.TB(), base.JSONUnmarshal(body, &changes))
+		}
+		c.recordChanges(rq.Properties[db.BlipCollection], changes)
+		if !rq.NoReply() {
+			rq.Response().SetBody([]byte("[]")) // don't ask for any revisions
+		}
+	}
+	return c
+}
+
+func (c *subChangesTestClient) recordChanges(collection string, changes [][]any) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	for _, change := range changes {
+		c.docs[collection] = append(c.docs[collection], change[1].(string))
+	}
+}
+
+func (c *subChangesTestClient) receivedDocs(collection string) []string {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	return slices.Clone(c.docs[collection])
+}
+
+// requireDocs waits for exactly the given docs to have been received on a collection.
+func (c *subChangesTestClient) requireDocs(t *testing.T, collection string, expected ...string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		assert.Equal(ct, expected, c.receivedDocs(collection))
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+// send issues a request and returns the error code and body of the response. The error code is empty on success.
+func (c *subChangesTestClient) send(t *testing.T, profile, collection string, properties blip.Properties, body string) (errorCode, responseBody string) {
+	t.Helper()
+	rq := blip.NewRequest()
+	rq.SetProfile(profile)
+	if collection != "" {
+		rq.Properties[db.BlipCollection] = collection
+	}
+	maps.Copy(rq.Properties, properties)
+	if body != "" {
+		rq.SetBody([]byte(body))
+	}
+	if !assert.True(t, c.sender.Send(rq)) {
+		return "not sent", ""
+	}
+	response, err := rq.Response().Body()
+	assert.NoError(t, err)
+	return rq.Response().Properties[db.BlipErrorCode], string(response)
+}
+
+// TestSubChangesRejectedRequestSideEffects covers the state that a rejected subChanges request shares with the rest of the
+// connection: the one-subscription-per-collection guard, the context used by unsubChanges and connection close, the channel
+// filter, replication stats, other collections, and other connections.
+func TestSubChangesRejectedRequestSideEffects(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyHTTP, base.KeySync, base.KeySyncMsg)
+
+	const alreadyActive = "already has an outstanding subChanges"
+	continuous := blip.Properties{db.SubChangesContinuous: "true"}
+	oneShot := blip.Properties{db.SubChangesContinuous: "false"}
+	badFilter := blip.Properties{db.SubChangesContinuous: "true", db.SubChangesFilter: "unknown"}
+
+	type testEnv struct {
+		rt         *RestTester
+		client     *subChangesTestClient
+		collection string // collection property for the first collection, empty when running with the default collection
+		stats      *base.CBLReplicationPullStats
+	}
+	setup := func(t *testing.T) testEnv {
+		rt := NewRestTester(t, &RestTesterConfig{GuestEnabled: true, SyncFn: channels.DocChannelsSyncFunction})
+		t.Cleanup(rt.Close)
+		client := newSubChangesTestClient(rt)
+		t.Cleanup(client.Close)
+		env := testEnv{rt: rt, client: client, stats: rt.GetDatabase().DbStats.CBLReplicationPull()}
+		if client.useCollections {
+			env.collection = "0"
+		}
+		return env
+	}
+	requireSubChanges := func(t *testing.T, client *subChangesTestClient, collection string, properties blip.Properties, expectedCode, expectedBody string) {
+		t.Helper()
+		code, body := client.send(t, db.MessageSubChanges, collection, properties, "")
+		require.Equal(t, expectedCode, code, "resp: %s", body)
+		require.Contains(t, body, expectedBody)
+	}
+	requireUnsub := func(t *testing.T, client *subChangesTestClient, collection string) {
+		t.Helper()
+		code, body := client.send(t, db.MessageUnsubChanges, collection, nil, "")
+		require.Empty(t, code, "resp: %s", body)
+	}
+
+	t.Run("rejection does not release an active subscription", func(t *testing.T) {
+		env := setup(t)
+		requireSubChanges(t, env.client, env.collection, continuous, "", "")
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveContinuous.Value, 1)
+
+		// The first two are refused by the guard, the last one is refused before reaching it.
+		requireSubChanges(t, env.client, env.collection, badFilter, "500", alreadyActive)
+		requireSubChanges(t, env.client, env.collection, continuous, "500", alreadyActive)
+		requireSubChanges(t, env.client, env.collection, blip.Properties{db.SubChangesSince: `"bad`}, "400", "Invalid subChanges parameters")
+		requireSubChanges(t, env.client, env.collection, oneShot, "500", alreadyActive)
+
+		// The original feed is still the only one, so each doc is sent once.
+		env.rt.PutDoc("doc1", `{"channels": ["A"]}`)
+		env.client.requireDocs(t, env.collection, "doc1")
+		env.rt.PutDoc("doc2", `{"channels": ["A"]}`)
+		env.client.requireDocs(t, env.collection, "doc1", "doc2")
+		require.EqualValues(t, 1, env.stats.NumPullReplActiveContinuous.Value())
+		require.EqualValues(t, 1, env.stats.NumPullReplTotalContinuous.Value())
+		require.EqualValues(t, 0, env.stats.NumPullReplTotalOneShot.Value())
+	})
+
+	t.Run("accepted retry holds the guard and uses its own filter", func(t *testing.T) {
+		env := setup(t)
+		for range 5 {
+			requireSubChanges(t, env.client, env.collection, badFilter, "400", "Unknown filter")
+		}
+		require.EqualValues(t, 0, env.stats.NumPullReplTotalContinuous.Value())
+		require.EqualValues(t, 0, env.stats.NumPullReplSinceZero.Value())
+
+		requireSubChanges(t, env.client, env.collection, blip.Properties{
+			db.SubChangesContinuous: "true",
+			db.SubChangesFilter:     base.ByChannelFilter,
+			db.SubChangesChannels:   "A",
+		}, "", "")
+		requireSubChanges(t, env.client, env.collection, continuous, "500", alreadyActive)
+		env.rt.PutDoc("other", `{"channels": ["B"]}`)
+		env.rt.PutDoc("doc1", `{"channels": ["A"]}`)
+		env.client.requireDocs(t, env.collection, "doc1")
+		require.EqualValues(t, 1, env.stats.NumPullReplTotalContinuous.Value())
+		require.EqualValues(t, 1, env.stats.NumPullReplActiveContinuous.Value())
+	})
+
+	t.Run("docIDs retry as one-shot, then subscribe again", func(t *testing.T) {
+		env := setup(t)
+		env.rt.PutDoc("doc1", `{"channels": ["A"]}`)
+		env.rt.PutDoc("doc2", `{"channels": ["A"]}`)
+		env.rt.WaitForPendingChanges()
+
+		const docIDs = `{"docIDs": ["doc2"]}`
+		code, body := env.client.send(t, db.MessageSubChanges, env.collection, continuous, docIDs)
+		require.Equal(t, "400", code, "resp: %s", body)
+		code, body = env.client.send(t, db.MessageSubChanges, env.collection, oneShot, docIDs)
+		require.Empty(t, code, "resp: %s", body)
+		env.client.requireDocs(t, env.collection, "doc2")
+		base.RequireWaitForStat(t, env.stats.NumPullReplTotalOneShot.Value, 1)
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveOneShot.Value, 0)
+
+		// The finished feed cancelled its context. A rejection followed by a retry must not run on the cancelled one.
+		requireSubChanges(t, env.client, env.collection, badFilter, "400", "Unknown filter")
+		requireSubChanges(t, env.client, env.collection, continuous, "", "")
+		env.client.requireDocs(t, env.collection, "doc2", "doc1", "doc2")
+	})
+
+	t.Run("unsubChanges around a rejection", func(t *testing.T) {
+		env := setup(t)
+		requireSubChanges(t, env.client, env.collection, badFilter, "400", "Unknown filter")
+		requireUnsub(t, env.client, env.collection) // nothing to stop, but cancels the context the retry would use
+		requireSubChanges(t, env.client, env.collection, continuous, "", "")
+		env.rt.PutDoc("doc1", `{"channels": ["A"]}`)
+		env.client.requireDocs(t, env.collection, "doc1")
+
+		requireUnsub(t, env.client, env.collection)
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveContinuous.Value, 0)
+		requireSubChanges(t, env.client, env.collection, badFilter, "400", "Unknown filter")
+		requireSubChanges(t, env.client, env.collection, continuous, "", "")
+		env.client.requireDocs(t, env.collection, "doc1", "doc1")
+
+		// The retried feed can still be stopped.
+		requireUnsub(t, env.client, env.collection)
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveContinuous.Value, 0)
+		require.EqualValues(t, 2, env.stats.NumPullReplTotalContinuous.Value())
+	})
+
+	t.Run("requestPlus sequence lookup failure", func(t *testing.T) {
+		env := setup(t)
+		env.rt.PutDoc("doc1", `{"channels": ["A"]}`)
+		env.rt.WaitForPendingChanges()
+
+		// Make the lookup fail by replacing the sequence counter with something that isn't a number.
+		ctx := env.rt.Context()
+		metadataStore := env.rt.GetDatabase().MetadataStore
+		seqKey := env.rt.GetDatabase().MetadataKeys.SyncSeqKey()
+		counter, _, err := metadataStore.GetRaw(ctx, seqKey)
+		require.NoError(t, err)
+		require.NoError(t, metadataStore.SetRaw(ctx, seqKey, 0, nil, []byte(`"not a number"`)))
+		requestPlus := blip.Properties{db.SubChangesContinuous: "false", db.SubChangesRequestPlus: "true"}
+		requireSubChanges(t, env.client, env.collection, requestPlus, "503", "Unable to retrieve current sequence")
+		require.NoError(t, metadataStore.SetRaw(ctx, seqKey, 0, nil, counter))
+
+		requireSubChanges(t, env.client, env.collection, requestPlus, "", "")
+		env.client.requireDocs(t, env.collection, "doc1")
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveOneShot.Value, 0)
+		require.EqualValues(t, 1, env.stats.NumPullReplTotalOneShot.Value())
+	})
+
+	t.Run("concurrent requests", func(t *testing.T) {
+		env := setup(t)
+		var accepted atomic.Int32
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() {
+				if i%2 == 0 {
+					code, body := env.client.send(t, db.MessageSubChanges, env.collection, badFilter, "")
+					assert.Contains(t, []string{"400", "500"}, code, "resp: %s", body)
+					return
+				}
+				code, body := env.client.send(t, db.MessageSubChanges, env.collection, continuous, "")
+				if code == "" {
+					accepted.Add(1)
+					return
+				}
+				assert.Equal(t, "500", code)
+				assert.Contains(t, body, alreadyActive)
+			})
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, accepted.Load(), "exactly one valid request should win")
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveContinuous.Value, 1)
+		require.EqualValues(t, 1, env.stats.NumPullReplTotalContinuous.Value())
+	})
+
+	t.Run("other connections and close", func(t *testing.T) {
+		env := setup(t)
+		requireSubChanges(t, env.client, env.collection, continuous, "", "")
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveContinuous.Value, 1)
+
+		// One connection closes straight after a rejection, the other after a rejection and a retry.
+		rejectedOnly := newSubChangesTestClient(env.rt)
+		requireSubChanges(t, rejectedOnly, env.collection, badFilter, "400", "Unknown filter")
+		rejectedOnly.Close()
+		retried := newSubChangesTestClient(env.rt)
+		requireSubChanges(t, retried, env.collection, badFilter, "400", "Unknown filter")
+		requireSubChanges(t, retried, env.collection, continuous, "", "")
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveContinuous.Value, 2)
+		retried.Close()
+		base.RequireWaitForStat(t, env.stats.NumPullReplActiveContinuous.Value, 1)
+
+		requireSubChanges(t, env.client, env.collection, continuous, "500", alreadyActive)
+		env.rt.PutDoc("doc1", `{"channels": ["A"]}`)
+		env.client.requireDocs(t, env.collection, "doc1")
+	})
+
+	t.Run("other collections on the connection", func(t *testing.T) {
+		base.TestRequiresCollections(t)
+		rt := NewRestTesterMultipleCollections(t, &RestTesterConfig{GuestEnabled: true}, 2)
+		defer rt.Close()
+		client := newSubChangesTestClient(rt)
+		defer client.Close()
+		stats := rt.GetDatabase().DbStats.CBLReplicationPull()
+
+		requireSubChanges(t, client, "0", continuous, "", "")
+		requireSubChanges(t, client, "1", badFilter, "400", "Unknown filter")
+		requireSubChanges(t, client, "0", continuous, "500", alreadyActive)
+		requireSubChanges(t, client, "1", continuous, "", "")
+		requireSubChanges(t, client, "1", continuous, "500", alreadyActive)
+		base.RequireWaitForStat(t, stats.NumPullReplActiveContinuous.Value, 2)
+
+		collections := rt.getCollectionsForBLIP()
+		rt.PutDocInCollection(collections[0], "doc0", `{}`)
+		rt.PutDocInCollection(collections[1], "doc1", `{}`)
+		client.requireDocs(t, "0", "doc0")
+		client.requireDocs(t, "1", "doc1")
+	})
+}
+
 func TestBlipInternalPropertiesHandling(t *testing.T) {
 	ctx := base.TestCtx(t)
 	base.LongRunningTest(t)

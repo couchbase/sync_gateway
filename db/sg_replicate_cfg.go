@@ -63,6 +63,7 @@ const (
 	ConfigErrorInvalidConflictResolutionTypeFmt = "Conflict resolution type is invalid, valid values are %s/%s/%s/%s"
 	ConfigErrorInvalidDirectionFmt              = "Invalid replication direction %q, valid values are %s/%s/%s"
 	ConfigErrorBadChannelsArray                 = "Bad channels array in query_params for sync_gateway/bychannel filter"
+	ConfigErrorNoPullChannels                   = "sync_gateway/bychannel filter requires at least one channel in query_params for each collection of a pull replication"
 )
 
 // ClusterUpdateFunc is callback signature used when updating the cluster configuration
@@ -262,6 +263,28 @@ func (rc *ReplicationConfig) ValidateReplication(fromConfig bool) (err error) {
 func (rc *ReplicationConfig) validateFilteredChannels() error {
 	_, _, err := CollectionChannelsFromQueryParams(rc.CollectionsLocal, rc.QueryParams)
 	return err
+}
+
+// validatePullChannels makes sure that a pull with a channel filter has channels to filter by, since the remote rejects the
+// request for changes otherwise. This isn't part of ValidateReplication, which also runs on stored configs: failing there
+// would stop the push of an existing pushAndPull replication, and an empty filter is valid for a push.
+func (rc *ReplicationConfig) validatePullChannels() error {
+	if rc.Filter != base.ByChannelFilter || rc.Direction == ActiveReplicatorTypePush {
+		return nil
+	}
+	perCollectionChannels, allCollectionsChannels, err := CollectionChannelsFromQueryParams(rc.CollectionsLocal, rc.QueryParams)
+	if err != nil {
+		return err
+	}
+	if len(perCollectionChannels) == 0 {
+		perCollectionChannels = [][]string{allCollectionsChannels}
+	}
+	for _, channels := range perCollectionChannels {
+		if len(channels) == 0 {
+			return base.HTTPErrorf(http.StatusBadRequest, ConfigErrorNoPullChannels)
+		}
+	}
+	return nil
 }
 
 // Upsert updates ReplicationConfig with any non-empty properties specified in the incoming replication config.
@@ -1320,6 +1343,9 @@ func (m *sgReplicateManager) UpsertReplication(ctx context.Context, replication 
 		validateErr := cluster.Replications[replication.ID].ValidateReplication(false)
 		if validateErr != nil {
 			return true, validateErr
+		}
+		if err := cluster.Replications[replication.ID].validatePullChannels(); err != nil {
+			return true, err
 		}
 
 		cluster.RebalanceReplications()

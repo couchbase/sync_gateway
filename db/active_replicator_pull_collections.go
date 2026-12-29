@@ -27,14 +27,25 @@ func (apr *ActivePullReplicator) _startPullWithCollections() error {
 		return err
 	}
 
+	// Send all of the requests before waiting for any response, to avoid a round trip per collection.
+	subChangesRequests := make([]*SubChangesRequest, 0, len(apr.namedCollections))
 	err = apr.forEachCollection(func(c *activeReplicatorCollection) error {
 		since := c.Checkpointer.lastCheckpointSeq.String()
-		err = apr._subChanges(new(*c.collectionIdx), since)
-		return err
+		subChangesRequest, err := apr._sendSubChanges(new(*c.collectionIdx), since)
+		if err != nil {
+			return err
+		}
+		subChangesRequests = append(subChangesRequests, subChangesRequest)
+		return nil
 	})
-
 	if err != nil {
 		return err
+	}
+
+	for _, subChangesRequest := range subChangesRequests {
+		if err := waitForSubChangesResponse(subChangesRequest); err != nil {
+			return err
+		}
 	}
 
 	return nil
