@@ -1349,7 +1349,8 @@ func (btcc *BlipTesterCollectionClient) sendProposeChanges(ctx context.Context, 
 }
 
 // sends a rev request to the server for the given change, waits for response and updates the last known replication.
-func (btcc *BlipTesterCollectionClient) sendRev(ctx context.Context, change proposeChangeBatchEntry, deltasSupported bool) {
+// Returns an error if the server rejects the rev or the connection ends before it responds.
+func (btcc *BlipTesterCollectionClient) sendRev(ctx context.Context, change proposeChangeBatchEntry, deltasSupported bool) error {
 	revRequest := blip.NewRequest()
 	revRequest.SetProfile(db.MessageRev)
 	revRequest.Properties[db.RevMessageID] = change.docID
@@ -1383,17 +1384,40 @@ func (btcc *BlipTesterCollectionClient) sendRev(ctx context.Context, change prop
 	errorCode := revResp.Properties["Error-Code"]
 	// if there is something wrong with the delta, resend as a non delta
 	if errorCode == strconv.Itoa(http.StatusUnprocessableEntity) && deltasSupported {
-		btcc.sendRev(ctx, change, false)
-		return
+		return btcc.sendRev(ctx, change, false)
 	}
 	if errorCode == strconv.Itoa(http.StatusConflict) {
 		// If there is a conflict created between the proceeding proposeChanges and this rev message.
 		// this is not an error.
-		return
+		return nil
 	}
-	require.NotContains(btcc.TB(), maps.Keys(revResp.Properties), "Error-Domain", "unexpected error response from rev %#v", revResp)
+	if errorDomain, ok := revResp.Properties["Error-Domain"]; ok {
+		body, _ := revResp.Body()
+		return fmt.Errorf("rev %s / %#v rejected with %s %s: %s", change.docID, change.version, errorDomain, errorCode, body)
+	}
+	// go-blip completes a pending request with an empty response when the connection ends
+	select {
+	case <-btcc.parent.pushReplication.bt.disconnected:
+		if len(revResp.Properties) == 0 {
+			return fmt.Errorf("connection ended before the response to rev %s / %#v", change.docID, change.version)
+		}
+	default:
+	}
 	base.DebugfCtx(ctx, base.KeySGTest, "peer acked rev %s / %#v", change.docID, change.version)
 	btcc.updateLastReplicatedRev(change.docID, change.version, revRequest)
+	return nil
+}
+
+// PushRev adds a revision to the client and sends it to the server as a rev message, waiting for the response.
+// Returns an error if the server rejects the revision or the connection ends before it responds.
+func (btcc *BlipTesterCollectionClient) PushRev(docID string, parentVersion *DocVersion, body []byte) (DocVersion, error) {
+	version := btcc.AddRev(docID, parentVersion, body)
+	btcc.seqLock.RLock()
+	seq := btcc._seqFromDocID[docID]
+	btcc.seqLock.RUnlock()
+	change, ok := btcc.getProposeChangesForSeq(seq)
+	require.True(btcc.TB(), ok, "doc %s not found on client", docID)
+	return version, btcc.sendRev(btcc.ctx, *change, false)
 }
 
 func (btcc *BlipTesterCollectionClient) sendRevisions(ctx context.Context, changesBatch []proposeChangeBatchEntry) {
@@ -1443,7 +1467,7 @@ func (btcc *BlipTesterCollectionClient) sendRevisions(ctx context.Context, chang
 		}
 		switch status {
 		case 0:
-			btcc.sendRev(ctx, change, serverDeltas && btcc.parent.ClientDeltas)
+			require.NoError(btcc.TB(), btcc.sendRev(ctx, change, serverDeltas && btcc.parent.ClientDeltas))
 		case 304:
 			// peer already has doc version
 			base.DebugfCtx(ctx, base.KeySGTest, "peer already has doc %s / %v", change.docID, change.version)
@@ -2356,12 +2380,30 @@ func (btcc *BlipTesterCollectionClient) GetPullRevMessage(docID string, version 
 	return nil, false
 }
 
+// WaitForPullDisconnected waits for the client's pull replication connection to end, failing the test if it does not.
+func (btcRunner *BlipTestClientRunner) WaitForPullDisconnected(clientID uint32) {
+	btcRunner.TB().Helper()
+	base.RequireChanClosed(btcRunner.TB(), btcRunner.clients[clientID].pullReplication.bt.disconnected, "pull replication connection was not disconnected")
+}
+
+// WaitForPushDisconnected waits for the client's push replication connection to end, failing the test if it does not.
+func (btcRunner *BlipTestClientRunner) WaitForPushDisconnected(clientID uint32) {
+	btcRunner.TB().Helper()
+	base.RequireChanClosed(btcRunner.TB(), btcRunner.clients[clientID].pushReplication.bt.disconnected, "push replication connection was not disconnected")
+}
+
 func (btcRunner *BlipTestClientRunner) StartPull(clientID uint32) {
 	btcRunner.SingleCollection(clientID).StartPull()
 }
 
 func (btcRunner *BlipTestClientRunner) StartPush(clientID uint32) {
 	btcRunner.SingleCollection(clientID).StartPush()
+}
+
+// PushRev adds a revision to the client and pushes it to the server, waiting for the response. Returns an error if the
+// server rejects the revision or the connection ends before it responds.
+func (btcRunner *BlipTestClientRunner) PushRev(clientID uint32, docID string, parentVersion *DocVersion, body []byte) (DocVersion, error) {
+	return btcRunner.SingleCollection(clientID).PushRev(docID, parentVersion, body)
 }
 
 func (btcRunner *BlipTestClientRunner) StartPushWithOpts(clientID uint32, opts BlipTesterPushOptions) {

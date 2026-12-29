@@ -584,15 +584,22 @@ func (rt *RestTester) GetDatabase() *db.DatabaseContext {
 	return nil
 }
 
-// CreateUser creates a user with the default password and channels scoped to a single test collection.
+// CreateUser creates a user with the default password and channels scoped to a single test collection. For
+// base.GuestUsername it enables the guest user with those channels, since the guest user always exists.
 func (rt *RestTester) CreateUser(username string, channels []string, roles ...string) {
+	payload := GetUserPayload(rt.TB(), "", RestTesterDefaultUserPassword, "", rt.GetSingleDataStore(), channels, roles)
+	expectedStatus := http.StatusCreated
+	if username == base.GuestUsername {
+		payload = getGuestPayload(rt.TB(), rt.GetSingleDataStore(), channels, roles)
+		expectedStatus = http.StatusOK
+	}
 	var response *TestResponse
 	if rt.AdminInterfaceAuthentication {
-		response = rt.SendAdminRequestWithAuth(http.MethodPut, "/{{.db}}/_user/"+username, GetUserPayload(rt.TB(), "", RestTesterDefaultUserPassword, "", rt.GetSingleDataStore(), channels, roles), base.TestClusterUsername(), base.TestClusterPassword())
+		response = rt.SendAdminRequestWithAuth(http.MethodPut, "/{{.db}}/_user/"+username, payload, base.TestClusterUsername(), base.TestClusterPassword())
 	} else {
-		response = rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, GetUserPayload(rt.TB(), "", RestTesterDefaultUserPassword, "", rt.GetSingleDataStore(), channels, roles))
+		response = rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, payload)
 	}
-	RequireStatus(rt.TB(), response, http.StatusCreated)
+	RequireStatus(rt.TB(), response, expectedStatus)
 }
 
 // SetUserChannels replaces the user's admin channels via the admin API. With no channels, the user loses them all.
@@ -617,6 +624,18 @@ func (rt *RestTester) DeleteUser(username string) {
 		response = rt.SendAdminRequestWithAuth(http.MethodDelete, "/{{.db}}/_user/"+username, "", base.TestClusterUsername(), base.TestClusterPassword())
 	} else {
 		response = rt.SendAdminRequest(http.MethodDelete, "/{{.db}}/_user/"+username, "")
+	}
+	RequireStatus(rt.TB(), response, http.StatusOK)
+}
+
+// DisableUser disables the given user via the admin API.
+func (rt *RestTester) DisableUser(username string) {
+	rt.TB().Helper()
+	var response *TestResponse
+	if rt.AdminInterfaceAuthentication {
+		response = rt.SendAdminRequestWithAuth(http.MethodPut, "/{{.db}}/_user/"+username, `{"disabled":true}`, base.TestClusterUsername(), base.TestClusterPassword())
+	} else {
+		response = rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, `{"disabled":true}`)
 	}
 	RequireStatus(rt.TB(), response, http.StatusOK)
 }
@@ -674,7 +693,7 @@ func (rt *RestTester) NewUserWaiter(username string) *db.ChangeWaiter {
 	// Catch up on the principal docs written so far, so the waiter can only be satisfied by a
 	// subsequent change
 	rt.WaitForPendingChanges()
-	user, err := rt.GetDatabase().Authenticator(rt.Context()).GetUser(username)
+	user, err := rt.GetDatabase().Authenticator(rt.Context()).GetUser(internalUserName(username))
 	require.NoError(rt.TB(), err)
 	require.NotNil(rt.TB(), user, "user %q not found", username)
 	userDB, err := db.GetDatabase(rt.GetDatabase(), user)
@@ -1266,9 +1285,12 @@ func Request(method, resource, body string) *http.Request {
 	return request
 }
 
+// RequestByUser returns a request authenticated as username. base.GuestUsername sends no credentials, as the guest user.
 func RequestByUser(method, resource, body, username string) *http.Request {
 	r := Request(method, resource, body)
-	r.SetBasicAuth(username, RestTesterDefaultUserPassword)
+	if username != base.GuestUsername {
+		r.SetBasicAuth(username, RestTesterDefaultUserPassword)
+	}
 	return r
 }
 
@@ -1395,11 +1417,18 @@ type BlipTester struct {
 	// Set when we receive a reply to a getCollections request. Used to verify that all messages after that contain a
 	// `collection` property.
 	useCollections bool
+
+	disconnected chan struct{} // closed when the websocket connection ends, from either side
 }
 
 // Close the bliptester
 func (bt BlipTester) Close() {
-	bt.sender.Close()
+	select {
+	case <-bt.disconnected:
+		// go-blip already stopped the sender, and closing again waits for a close handshake that never comes
+	default:
+		bt.sender.Close()
+	}
 	if !bt.avoidRestTesterClose {
 		bt.restTester.Close()
 	}
@@ -1482,7 +1511,8 @@ func NewBlipTesterFromSpec(tb testing.TB, spec BlipTesterSpec) *BlipTester {
 // testing connection error conditions. Use NewBlipTesterFromSpec for most tests.
 func createBlipTesterWithSpec(rt *RestTester, spec BlipTesterSpec) (*BlipTester, error) {
 	bt := &BlipTester{
-		restTester: rt,
+		restTester:   rt,
+		disconnected: make(chan struct{}),
 	}
 
 	if !rt.GetDatabase().OnlyDefaultCollection() {
@@ -1526,6 +1556,9 @@ func createBlipTesterWithSpec(rt *RestTester, spec BlipTesterSpec) (*BlipTester,
 	bt.blipContext.FatalErrorHandler = func(err error) {
 		bt.TB().Fatalf("BLIP fatal error: %v", err)
 	}
+	bt.blipContext.OnExitCallback = func() {
+		close(bt.disconnected)
+	}
 	bt.blipContext.HandlerPanicHandler = func(request, response *blip.Message, err any) {
 		stack := debug.Stack()
 		bt.TB().Fatalf("Panic while handling %s: %v\n%s", request.Profile(), err, string(stack))
@@ -1536,7 +1569,7 @@ func createBlipTesterWithSpec(rt *RestTester, spec BlipTesterSpec) (*BlipTester,
 	}
 
 	config.HTTPHeader = make(http.Header)
-	if len(spec.connectingUsername) > 0 {
+	if internalUserName(spec.connectingUsername) != "" {
 		config.HTTPHeader.Add("Authorization", GetBasicAuthHeader(bt.TB(), spec.connectingUsername, RestTesterDefaultUserPassword))
 	}
 	if spec.origin != nil {
@@ -1737,6 +1770,20 @@ func GetUserPayload(t testing.TB, username, password, email string, collection s
 		config.ExplicitRoleNames = &roleSet
 	}
 
+	marshalledConfig, err := addChannelsToPrincipal(config, collection, chans)
+	require.NoError(t, err)
+	return string(marshalledConfig)
+}
+
+// getGuestPayload returns a payload for the _user endpoint that enables the guest user with the given channels and roles.
+func getGuestPayload(t testing.TB, collection sgbucket.DataStore, chans, roles []string) string {
+	disabled := false
+	config := PrincipalConfigForWrite{}
+	config.Disabled = &disabled
+	if roles != nil {
+		roleSet := base.SetOf(roles...)
+		config.ExplicitRoleNames = &roleSet
+	}
 	marshalledConfig, err := addChannelsToPrincipal(config, collection, chans)
 	require.NoError(t, err)
 	return string(marshalledConfig)

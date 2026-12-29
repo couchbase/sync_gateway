@@ -896,8 +896,7 @@ func TestGetAllChannelsByUserNonexistentAndDeletedUser(t *testing.T) {
 	userGrant.request(rt)
 
 	// delete user
-	resp = rt.SendAdminRequest("DELETE", "/db/_user/user1", ``)
-	RequireStatus(t, resp, http.StatusOK)
+	rt.DeleteUser("user1")
 
 	// Get deleted user all channels, expect 404
 	resp = rt.SendDiagnosticRequest("GET", "/db/_user/user1/_all_channels", ``)

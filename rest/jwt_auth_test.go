@@ -529,7 +529,7 @@ func TestLocalJWTDisabledUser(t *testing.T) {
 
 	RequireStatus(t, rt.SendRequestWithHeaders(http.MethodGet, "/{{.db}}/", "", headers), http.StatusOK)
 
-	RequireStatus(t, rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, `{"disabled":true}`), http.StatusOK)
+	rt.DisableUser(username)
 	AssertStatus(t, rt.SendRequestWithHeaders(http.MethodGet, "/{{.db}}/", "", headers), http.StatusUnauthorized)
 
 	RequireStatus(t, rt.SendAdminRequest(http.MethodPut, "/{{.db}}/_user/"+username, `{"disabled":false}`), http.StatusOK)
