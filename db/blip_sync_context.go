@@ -67,7 +67,6 @@ func NewBlipSyncContext(ctx context.Context, bc *blip.Context, db *Database, rep
 	bsc.stats.lastReportTime.Store(time.Now().UnixMilli())
 
 	if u := db.User(); u != nil {
-		bsc.userName = u.Name()
 		err := u.InitializeRoles()
 		if err != nil {
 			return nil, err
@@ -113,7 +112,6 @@ type BlipSyncContext struct {
 	useDeltas                   bool              // Whether deltas can be used for this connection - This should be set via setUseDeltas()
 	sgCanUseDeltas              bool              // Whether deltas can be used by Sync Gateway for this connection
 	userChangeWaiter            *ChangeWaiter     // Tracks whether the users/roles associated with the replication have changed
-	userName                    string            // Avoid contention on db.user during userChangeWaiter user lookup
 	replicationStats            *BlipSyncStats    // Replication stats
 	purgeOnRemoval              bool              // Purges the document when we pull a _removed:true revision.
 	conflictResolver            ConflictResolvers // Conflict resolver(s) for active replications, we possibly have two if running in version 4 replication mode for use when legacy revs are present

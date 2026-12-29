@@ -335,3 +335,51 @@ func TestChangesBatchLogString(t *testing.T) {
 	}
 	assert.Equal(t, "[5,<ud>doc1</ud>,1-abc],[3:7,<ud>doc2</ud>,2-def,1],[8,<ud>doc3</ud>,3-abc,6],[9,<ud>doc4</ud>,4-abc,true]", changesBatchLogString(changeArray))
 }
+
+// TestRefreshUserCancelsConnection checks that a BLIP handler closes the connection once its user is disabled.
+func TestRefreshUserCancelsConnection(t *testing.T) {
+	testCases := []struct {
+		name     string
+		username string
+	}{
+		{name: "user", username: "user1"},
+		{name: "guest", username: ""},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			db, ctx := SetupTestDB(t)
+			defer db.Close(ctx)
+
+			a := db.Authenticator(ctx)
+			user, err := a.GetUser(testCase.username)
+			require.NoError(t, err)
+			if user == nil {
+				user, err = a.NewUser(testCase.username, "letmein", nil)
+				require.NoError(t, err)
+			}
+			user.SetDisabled(false)
+			require.NoError(t, a.Save(user))
+			db.SetUser(user)
+
+			connCtx, cancelFunc := context.WithCancelCause(ctx)
+			defer cancelFunc(errors.New("test teardown"))
+			blipCtx, blipContext, err := NewSGBlipContext(connCtx, "", nil, nil)
+			require.NoError(t, err)
+			bsc, err := NewBlipSyncContext(blipCtx, blipContext, db, nil, cancelFunc)
+			require.NoError(t, err)
+			defer bsc.Close()
+
+			user.SetDisabled(true)
+			require.NoError(t, a.Save(user))
+			// refreshUser returns nil until the saved user doc arrives on the DCP feed and notifies the user waiter,
+			// so a new handler does not see the disabled user right away.
+			var refreshErr error
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				refreshErr = newBlipHandler(blipCtx, bsc, bsc.copyContextDatabase(), 1).refreshUser()
+				assert.Error(c, refreshErr)
+			}, 10*time.Second, time.Millisecond)
+			require.ErrorContains(t, refreshErr, ErrUserDisabled.Error())
+			require.Equal(t, refreshErr, context.Cause(connCtx))
+		})
+	}
+}

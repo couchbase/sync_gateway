@@ -82,3 +82,23 @@ func TestDynamicChannelGrant(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, existingBody)
 }
+
+// TestReloadUserDisabled checks that both ReloadUser methods fail once the user is disabled.
+func TestReloadUserDisabled(t *testing.T) {
+	db, ctx := SetupTestDB(t)
+	defer db.Close(ctx)
+
+	a := db.Authenticator(ctx)
+	user, err := a.NewUser("user1", "letmein", nil)
+	require.NoError(t, err)
+	require.NoError(t, a.Save(user))
+	db.SetUser(user)
+	dbCollection, ctx := GetSingleDatabaseCollectionWithUser(ctx, t, db)
+	require.NoError(t, db.ReloadUser(ctx))
+	require.NoError(t, dbCollection.ReloadUser(ctx))
+
+	user.SetDisabled(true)
+	require.NoError(t, a.Save(user))
+	require.ErrorIs(t, db.ReloadUser(ctx), ErrUserDisabled)
+	require.ErrorIs(t, dbCollection.ReloadUser(ctx), ErrUserDisabled)
+}

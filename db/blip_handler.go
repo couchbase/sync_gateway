@@ -128,7 +128,7 @@ func userBlipHandler(next blipHandlerFunc) blipHandlerFunc {
 func (bh *blipHandler) refreshUser() error {
 
 	bc := bh.BlipSyncContext
-	if bc.userName != "" {
+	if bh.db.User() != nil {
 		// Check whether user needs to be refreshed
 		bc.dbUserLock.Lock()
 		defer bc.dbUserLock.Unlock()
@@ -139,7 +139,9 @@ func (bh *blipHandler) refreshUser() error {
 			// Refresh the BlipSyncContext database
 			err := bc.blipContextDb.ReloadUser(bh.loggingCtx)
 			if err != nil {
-				return base.NewHTTPError(CBLReconnectErrorCode, err.Error())
+				httpErr := base.NewHTTPError(CBLReconnectErrorCode, err.Error())
+				bh.ctxCancelFunc(httpErr)
+				return httpErr
 			}
 			newUser := bc.blipContextDb.User()
 			err = newUser.InitializeRoles()
