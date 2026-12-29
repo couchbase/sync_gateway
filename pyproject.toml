@@ -41,7 +41,7 @@ dev = [
   "pytest-httpserver>=1.2.1",
   "ruff>=0.17.7",
   "trustme>=1.2.1",
-  "ty==1.4.0", # pre-release, pin exactly
+  "ty==1.5.0", # pre-release, pin exactly
 ]
 
 [tool.ty.environment]
