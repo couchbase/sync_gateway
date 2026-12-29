@@ -178,6 +178,9 @@ type LeakyBucketConfig struct {
 	// injecting CasMismatchErr on the insert/replace path.
 	WriteCasCallback func(key string) (uint64, error)
 
+	// DeleteCallback is called before Delete. If it returns a non-nil error, the underlying Delete is skipped.
+	DeleteCallback func(key string) error
+
 	CreateIndexIfNotExistsCallback func(indexName string)
 
 	// When IgnoreClose is set to true, bucket.Close() is a no-op.  Used when multiple references to a bucket are active.
@@ -274,6 +277,12 @@ func (b *LeakyBucket) setWriteCasCallback(fn func(string) (uint64, error)) {
 	b.configLock.Lock()
 	defer b.configLock.Unlock()
 	b._config.WriteCasCallback = fn
+}
+
+func (b *LeakyBucket) getDeleteCallback() func(string) error {
+	b.configLock.RLock()
+	defer b.configLock.RUnlock()
+	return b._config.DeleteCallback
 }
 
 func (b *LeakyBucket) getUpdateCallback() func(string) {

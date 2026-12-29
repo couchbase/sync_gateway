@@ -186,6 +186,7 @@ type StoppableBackgroundManager interface {
 	GetName() string
 	GetRunState() BackgroundProcessState
 	Stop(ctx context.Context) error
+	isHeartbeatReleased(ctx context.Context) bool
 }
 
 // updateStatusCallbackFunc is used inside a background process to signal that stats should be serialized to the
@@ -696,6 +697,16 @@ func (b *BackgroundManager[O]) markStop(ctx context.Context) error {
 	b.setRunState(BackgroundProcessStateStopping)
 
 	return nil
+}
+
+// isHeartbeatReleased returns false while a single node manager's heartbeat doc exists, since a new run cannot start
+// until the previous run deletes it. Other modes have no heartbeat doc.
+func (b *BackgroundManager[O]) isHeartbeatReleased(ctx context.Context) bool {
+	if b.mode() != backgroundManagerModeSingleNode {
+		return true
+	}
+	exists, err := b.clusterAwareOptions.metadataStore.Exists(ctx, b.clusterAwareOptions.HeartbeatDocID())
+	return err == nil && !exists
 }
 
 // GetRunState returns the in memory state of the background process. This may different from the serialized bucket state.
