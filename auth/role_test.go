@@ -203,3 +203,67 @@ func BenchmarkValidatePrincipalName(b *testing.B) {
 
 	}
 }
+
+func TestPruneHistoryBySequence(t *testing.T) {
+	testCases := []struct {
+		name           string
+		history        TimedSetHistory
+		seq            uint64
+		expectedPruned []string
+		expected       TimedSetHistory
+	}{
+		{
+			name:           "empty history",
+			history:        TimedSetHistory{},
+			seq:            10,
+			expectedPruned: []string{},
+			expected:       TimedSetHistory{},
+		},
+		{
+			name: "period that ends at seq is removed, later period stays",
+			history: TimedSetHistory{
+				"ch1": {UpdatedAt: 1, Entries: []GrantHistorySequencePair{{StartSeq: 1, EndSeq: 10}, {StartSeq: 12, EndSeq: 15}}},
+			},
+			seq:            10,
+			expectedPruned: []string{"ch1"},
+			expected: TimedSetHistory{
+				"ch1": {UpdatedAt: 1, Entries: []GrantHistorySequencePair{{StartSeq: 12, EndSeq: 15}}},
+			},
+		},
+		{
+			name: "grant with no periods left is removed",
+			history: TimedSetHistory{
+				"ch1": {UpdatedAt: 1, Entries: []GrantHistorySequencePair{{StartSeq: 1, EndSeq: 4}, {StartSeq: 6, EndSeq: 9}}},
+				"ch2": {UpdatedAt: 1, Entries: []GrantHistorySequencePair{{StartSeq: 5, EndSeq: 11}}},
+			},
+			seq:            10,
+			expectedPruned: []string{"ch1"},
+			expected: TimedSetHistory{
+				"ch2": {UpdatedAt: 1, Entries: []GrantHistorySequencePair{{StartSeq: 5, EndSeq: 11}}},
+			},
+		},
+		{
+			name: "period that ends after seq stays, even if it started before seq",
+			history: TimedSetHistory{
+				"ch1": {UpdatedAt: 1, Entries: []GrantHistorySequencePair{{StartSeq: 1, EndSeq: 20}}},
+			},
+			seq:            10,
+			expectedPruned: []string{},
+			expected: TimedSetHistory{
+				"ch1": {UpdatedAt: 1, Entries: []GrantHistorySequencePair{{StartSeq: 1, EndSeq: 20}}},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pruned := tc.history.PruneHistoryBySequence(tc.seq)
+			assert.ElementsMatch(t, tc.expectedPruned, pruned)
+			assert.Equal(t, tc.expected, tc.history)
+		})
+	}
+
+	t.Run("nil history", func(t *testing.T) {
+		var history TimedSetHistory
+		assert.Empty(t, history.PruneHistoryBySequence(10))
+	})
+}

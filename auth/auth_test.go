@@ -3224,3 +3224,167 @@ func requireExpandWildCardChannel(t *testing.T, user User, expectedChannels, cha
 	require.NoError(t, err)
 	assert.Equal(t, base.SetFromArray(expectedChannels), expandedChannels, "Expected channels %v to expand to %v", expectedChannels, channelsToExpand)
 }
+
+// TestGetPrincipalCompactsHistory makes sure that a user load removes the channel history that ended at or before
+// the purge sequence, keeps the user's role history and the history of roles, and writes the user only when it removes history.
+func TestGetPrincipalCompactsHistory(t *testing.T) {
+	ctx := base.TestCtx(t)
+	bucket := base.GetTestBucket(t)
+	defer bucket.Close(ctx)
+
+	const (
+		scope      = "scope1"
+		collection = "collection1"
+		purgeSeq   = 10
+	)
+	// newAuth returns an authenticator whose PurgeSequence returns *seq and counts its calls in *calls
+	newAuth := func(t *testing.T, seq *uint64, calls *int) *Authenticator {
+		opts := DefaultAuthenticatorOptions(ctx)
+		opts.Collections = map[string]map[string]struct{}{
+			base.DefaultScope: {base.DefaultCollection: {}},
+			scope:             {collection: {}},
+		}
+		if seq != nil {
+			opts.PurgeSequence = func() uint64 {
+				*calls++
+				return *seq
+			}
+		}
+		return NewTestAuthenticator(t, bucket.GetSingleDataStore(), nil, opts)
+	}
+	period := func(start, end uint64) GrantHistorySequencePair {
+		return GrantHistorySequencePair{StartSeq: start, EndSeq: end}
+	}
+	history := func(entries ...GrantHistorySequencePair) GrantHistory {
+		return GrantHistory{UpdatedAt: time.Now().Unix(), Entries: entries}
+	}
+	// saveUser writes a user that has channel history in both collections and role history
+	saveUser := func(t *testing.T, a *Authenticator, name string) {
+		user, err := a.NewUser(name, "password", base.SetOf("ch3"))
+		require.NoError(t, err)
+		user.SetChannelHistory(TimedSetHistory{
+			"ch1": history(period(1, 5), period(8, 12)),
+			"ch2": history(period(2, purgeSeq)),
+		})
+		user.SetCollectionChannelHistory(scope, collection, TimedSetHistory{
+			"chA": history(period(3, 4)),
+			"chB": history(period(11, 20)),
+		})
+		user.SetRoleHistory(TimedSetHistory{
+			"role1": history(period(1, 9)),
+			"role2": history(period(5, 15)),
+		})
+		require.NoError(t, a.Save(user))
+	}
+	getUser := func(t *testing.T, a *Authenticator, name string) User {
+		user, err := a.GetUser(name)
+		require.NoError(t, err)
+		require.NotNil(t, user)
+		return user
+	}
+
+	t.Run("user history at or before the purge sequence is removed", func(t *testing.T) {
+		seq, calls := uint64(purgeSeq), 0
+		a := newAuth(t, &seq, &calls)
+		saveUser(t, a, "alice")
+
+		user := getUser(t, a, "alice")
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, []GrantHistorySequencePair{period(8, 12)}, user.ChannelHistory()["ch1"].Entries)
+		assert.NotContains(t, maps.Keys(user.ChannelHistory()), "ch2")
+		collectionHistory := user.CollectionChannelHistory(scope, collection)
+		assert.NotContains(t, maps.Keys(collectionHistory), "chA")
+		assert.Equal(t, []GrantHistorySequencePair{period(11, 20)}, collectionHistory["chB"].Entries)
+		assert.Equal(t, []GrantHistorySequencePair{period(1, 9)}, user.RoleHistory()["role1"].Entries)
+		assert.Equal(t, []GrantHistorySequencePair{period(5, 15)}, user.RoleHistory()["role2"].Entries)
+
+		// the next load has nothing to remove, so it does not write the user
+		reloaded := getUser(t, a, "alice")
+		assert.Equal(t, user.Cas(), reloaded.Cas())
+		assert.Equal(t, user.ChannelHistory(), reloaded.ChannelHistory())
+		assert.Equal(t, user.CollectionChannelHistory(scope, collection), reloaded.CollectionChannelHistory(scope, collection))
+		assert.Equal(t, user.RoleHistory(), reloaded.RoleHistory())
+	})
+
+	t.Run("purge sequence of 0 keeps the history", func(t *testing.T) {
+		seq, calls := uint64(0), 0
+		a := newAuth(t, &seq, &calls)
+		saveUser(t, a, "bob")
+		saved := getUser(t, newAuth(t, nil, nil), "bob")
+
+		user := getUser(t, a, "bob")
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, saved.Cas(), user.Cas())
+		assert.Len(t, user.ChannelHistory(), 2)
+		assert.Len(t, user.CollectionChannelHistory(scope, collection), 2)
+		assert.Len(t, user.RoleHistory(), 2)
+	})
+
+	t.Run("nil PurgeSequence keeps the history", func(t *testing.T) {
+		a := newAuth(t, nil, nil)
+		saveUser(t, a, "carol")
+		saved := getUser(t, a, "carol")
+
+		user := getUser(t, a, "carol")
+		assert.Equal(t, saved.Cas(), user.Cas())
+		assert.Len(t, user.ChannelHistory(), 2)
+		assert.Len(t, user.CollectionChannelHistory(scope, collection), 2)
+		assert.Len(t, user.RoleHistory(), 2)
+	})
+
+	t.Run("purge sequence is not read for a principal without history", func(t *testing.T) {
+		seq, calls := uint64(purgeSeq), 0
+		a := newAuth(t, &seq, &calls)
+		user, err := a.NewUser("dave", "password", base.SetOf("ch1"))
+		require.NoError(t, err)
+		require.NoError(t, a.Save(user))
+
+		getUser(t, a, "dave")
+		assert.Equal(t, 0, calls)
+	})
+
+	t.Run("user role history is kept", func(t *testing.T) {
+		seq, calls := uint64(purgeSeq), 0
+		a := newAuth(t, &seq, &calls)
+		user, err := a.NewUser("erin", "password", base.SetOf("ch1"))
+		require.NoError(t, err)
+		user.SetRoleHistory(TimedSetHistory{"role1": history(period(1, 9))})
+		require.NoError(t, a.Save(user))
+		saved := getUser(t, newAuth(t, nil, nil), "erin")
+
+		user = getUser(t, a, "erin")
+		assert.Equal(t, 0, calls)
+		assert.Equal(t, saved.Cas(), user.Cas())
+		assert.Equal(t, []GrantHistorySequencePair{period(1, 9)}, user.RoleHistory()["role1"].Entries)
+	})
+
+	t.Run("role history is kept", func(t *testing.T) {
+		seq, calls := uint64(purgeSeq), 0
+		a := newAuth(t, &seq, &calls)
+		role, err := a.NewRole("role1", base.SetOf("ch1"))
+		require.NoError(t, err)
+		role.SetChannelHistory(TimedSetHistory{"ch0": history(period(1, 5))})
+		require.NoError(t, a.Save(role))
+		// the delete records the revocation of ch1 at sequence 20, after the purge sequence
+		require.NoError(t, a.DeleteRole(role, 20))
+
+		deleted, err := a.GetRoleIncDeleted("role1")
+		require.NoError(t, err)
+		require.NotNil(t, deleted)
+		require.True(t, deleted.IsDeleted())
+		assert.Equal(t, 0, calls)
+		assert.Equal(t, []GrantHistorySequencePair{period(1, 5)}, deleted.ChannelHistory()["ch0"].Entries)
+		assert.Equal(t, []GrantHistorySequencePair{period(1, 20)}, deleted.ChannelHistory()["ch1"].Entries)
+
+		role, err = a.NewRole("role2", base.SetOf("ch1"))
+		require.NoError(t, err)
+		role.SetChannelHistory(TimedSetHistory{"ch0": history(period(1, 5))})
+		require.NoError(t, a.Save(role))
+		loaded, err := a.GetRole("role2")
+		require.NoError(t, err)
+		require.NotNil(t, loaded)
+		assert.Equal(t, 0, calls)
+		assert.Equal(t, role.Cas(), loaded.Cas())
+		assert.Equal(t, []GrantHistorySequencePair{period(1, 5)}, loaded.ChannelHistory()["ch0"].Entries)
+	})
+}
