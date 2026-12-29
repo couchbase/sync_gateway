@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"runtime"
 	"sort"
 	"strconv"
@@ -515,39 +516,89 @@ func TestPushReplicationAPI(t *testing.T) {
 	})
 }
 
-// TestPushReplicationAfterDbAuditConfigUpdate ensures a database reloaded by PUT /{db}/_config/audit can still run
-// replications once the request that triggered the reload has completed and its context has been cancelled.
-func TestPushReplicationAfterDbAuditConfigUpdate(t *testing.T) {
+// TestPushReplicationAfterConfigUpdate ensures a running push replication keeps pushing and checkpointing after the
+// database is reloaded by a config request that has completed, so its context has been cancelled.
+func TestPushReplicationAfterConfigUpdate(t *testing.T) {
+	if !base.IsEnterpriseEdition() {
+		t.Skip("CE keeps replications in memory, so a database reload removes them")
+	}
 	base.RequireNumTestBuckets(t, 2)
 
-	activeRT := rest.NewRestTesterPersistentConfig(t)
-	t.Cleanup(activeRT.Close)
-	passiveRT := rest.NewRestTesterPersistentConfig(t)
-	t.Cleanup(passiveRT.Close)
+	configUpdates := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/{db}/_config/audit", `{"enabled":false}`},
+		{http.MethodPut, "/{keyspace}/_config/sync", `function(doc){channel(doc.channels);}`},
+		{http.MethodDelete, "/{keyspace}/_config/sync", ""},
+		{http.MethodPut, "/{keyspace}/_config/import_filter", `function(doc){return true;}`},
+		{http.MethodDelete, "/{keyspace}/_config/import_filter", ""},
+	}
+	collectionModes := []struct {
+		name          string
+		newRestTester func(testing.TB, *rest.RestTesterConfig) *rest.RestTester
+		skip          bool
+	}{
+		// Without collections, the push changes feed runs on the replicator's context, so a cancelled context stops
+		// documents from being pushed, not only checkpoints.
+		{name: "default collection", newRestTester: rest.NewRestTesterDefaultCollection},
+		{name: "named collection", newRestTester: rest.NewRestTester, skip: !base.TestsUseNamedCollections()},
+	}
+	for _, mode := range collectionModes {
+		for _, update := range configUpdates {
+			t.Run(fmt.Sprintf("%s/%s %s", mode.name, update.method, path.Base(update.path)), func(t *testing.T) {
+				if mode.skip {
+					t.Skip("named collections are not in use, so this repeats the default collection case")
+				}
+				newRestTester := func() *rest.RestTester {
+					rt := mode.newRestTester(t, &rest.RestTesterConfig{PersistentConfig: true})
+					t.Cleanup(rt.Close)
+					rest.RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
+					return rt
+				}
+				activeRT := newRestTester()
+				passiveRT := newRestTester()
 
-	const username = "alice"
-	passiveRT.CreateUser(username, []string{"*"})
-	passiveDBURL := userDBURL(passiveRT, username)
+				const username = "alice"
+				passiveRT.CreateUser(username, []string{"*"})
 
-	// RestTester requests use a context that is never cancelled, so go over real HTTP to get net/http behaviour.
-	resp, err := http.Post(adminDBURL(activeRT).String()+"/_config/audit", "application/json", strings.NewReader(`{"enabled":false}`))
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	activeRT.WaitForDBOnline()
+				const replicationID = "rep1"
+				replicationConfig := base.MustJSONMarshal(t, db.ReplicationConfig{
+					ID:                 replicationID,
+					Direction:          db.ActiveReplicatorTypePush,
+					Remote:             userDBURL(passiveRT, username).String(),
+					Continuous:         true,
+					CollectionsEnabled: !activeRT.GetDatabase().OnlyDefaultCollection(),
+				})
+				rest.RequireStatus(t, activeRT.SendAdminRequest(http.MethodPost, "/{{.db}}/_replication/", string(replicationConfig)), http.StatusCreated)
+				activeRT.WaitForReplicationStatus(replicationID, db.ReplicationStateRunning)
 
-	const replicationID = "rep1"
-	activeRT.CreateReplication(replicationID, passiveDBURL.String(), db.ActiveReplicatorTypePush, nil, true, db.ConflictResolverDefault, "")
-	activeRT.WaitForReplicationStatus(replicationID, db.ReplicationStateRunning)
+				version := activeRT.CreateTestDoc("doc1")
+				passiveRT.WaitForVersion("doc1", version)
 
-	const docID = "doc1"
-	version := activeRT.CreateTestDoc(docID)
-	passiveRT.WaitForVersion(docID, version)
+				// RestTester requests use a context that is never cancelled, so go over real HTTP to get net/http behaviour.
+				configURL := adminDBURL(activeRT)
+				configURL.Path = strings.NewReplacer("{db}", activeRT.GetDatabase().Name, "{keyspace}", activeRT.GetSingleKeyspace()).Replace(update.path)
+				req, err := http.NewRequest(update.method, configURL.String(), strings.NewReader(update.body))
+				require.NoError(t, err)
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				activeRT.WaitForDBOnline()
+				activeRT.WaitForReplicationStatus(replicationID, db.ReplicationStateRunning)
 
-	changes := activeRT.WaitForChanges(1, "/{{.keyspace}}/_changes?since=0", "", true)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.Equal(c, changes.Last_Seq.String(), activeRT.GetReplicationStatus(replicationID).LastSeqPush)
-	}, 20*time.Second, 50*time.Millisecond)
+				version = activeRT.CreateTestDoc("doc2")
+				passiveRT.WaitForVersion("doc2", version)
+
+				changes := activeRT.WaitForChanges(2, "/{{.keyspace}}/_changes?since=0", "", true)
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					assert.Equal(c, changes.Last_Seq.String(), activeRT.GetReplicationStatus(replicationID).LastSeqPush)
+				}, 20*time.Second, 50*time.Millisecond)
+			})
+		}
+	}
 }
 
 // TestPullReplicationAPI
