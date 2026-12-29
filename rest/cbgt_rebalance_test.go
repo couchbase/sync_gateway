@@ -288,6 +288,7 @@ func TestCbgtRebalanceOnNodeLeave(t *testing.T) {
 
 	rtc.RemoveNode(0)
 	node := rtc.Node(0)
+	require.Equal(t, []string{node.GetDatabase().UUID}, base.CbgtNodeUUIDs(t, node.GetDatabase().CfgSG))
 	base.RequireWaitForStat(t, node.GetDatabase().DbStats.SharedBucketImport().ImportPartitions.Value, numPartitions)
 	for name, pindex := range node.GetDatabase().ImportPartitionSnapshot(t) {
 		require.Len(t, strings.Split(pindex.SourcePartitions, ","), int(numVBuckets/numPartitions), "pindex %s", name)
@@ -301,4 +302,6 @@ func TestCbgtRebalanceOnNodeLeave(t *testing.T) {
 		require.NoError(t, err)
 	}
 	base.RequireWaitForStat(t, node.GetDatabase().DbStats.SharedBucketImport().ImportCount.Value, int64(len(docPerVBucket)))
+	// The stopped node must stay unregistered after the remaining node's heartbeat polls.
+	require.Equal(t, []string{node.GetDatabase().UUID}, base.CbgtNodeUUIDs(t, node.GetDatabase().CfgSG))
 }
