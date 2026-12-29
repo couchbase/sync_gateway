@@ -355,7 +355,7 @@ func TestDeferredCreateIndex(t *testing.T) {
 	require.True(t, exists)
 	require.Equal(t, IndexStateDeferred, meta.State)
 
-	buildErr := buildIndexes(ctx, n1qlStore, []string{indexName})
+	buildErr := buildIndexes(ctx, n1qlStore, []IndexDefinition{{Name: indexName}})
 	assert.NoError(t, buildErr, "Error building indexes")
 
 	readyErr := n1qlStore.WaitForIndexesOnline(ctx, []string{indexName}, WaitForIndexesDefault)
@@ -368,45 +368,24 @@ func TestDeferredCreateIndex(t *testing.T) {
 
 }
 
-func TestBuildDeferredIndexes(t *testing.T) {
+func TestCreateAndBuildDeferredIndexes(t *testing.T) {
 	ctx := TestCtx(t)
 	n1qlStore := getN1QLStore(t)
 
 	deferredIndexName := "testIndexDeferred"
 	nonDeferredIndexName := "testIndexNonDeferred"
-
-	deferN1qlOptions := &N1qlIndexOptions{
-		NumReplica: 0,
-		DeferBuild: true,
+	indexes := []IndexDefinition{
+		{Name: deferredIndexName, Expression: SyncPropertyName + ".`sequence`", Options: &N1qlIndexOptions{NumReplica: 0, DeferBuild: true}},
+		{Name: nonDeferredIndexName, Expression: SyncPropertyName + ".rev", Options: &N1qlIndexOptions{NumReplica: 0}},
 	}
+	require.NoError(t, CreateAndBuildDeferredIndexes(ctx, n1qlStore, indexes))
 
-	// Create a deferred and a non-deferred index
-	createExpression := SyncPropertyName + ".`sequence`"
-	err := n1qlStore.CreateIndex(ctx, deferredIndexName, createExpression, "", deferN1qlOptions)
-	if err != nil {
-		t.Errorf("Error creating index: %s", err)
-	}
-
-	createExpression = SyncPropertyName + ".rev"
-	err = n1qlStore.CreateIndex(ctx, nonDeferredIndexName, createExpression, "", &N1qlIndexOptions{NumReplica: 0})
-	if err != nil {
-		t.Fatalf("Error creating index: %s", err)
-	}
-
-	buildErr := n1qlStore.BuildDeferredIndexes(TestCtx(t), []string{deferredIndexName, nonDeferredIndexName})
-	assert.NoError(t, buildErr, "Error building indexes")
-
-	readyErr := n1qlStore.WaitForIndexesOnline(TestCtx(t), []string{deferredIndexName}, WaitForIndexesDefault)
-	assert.NoError(t, readyErr, "Error validating index online")
-	readyErr = n1qlStore.WaitForIndexesOnline(TestCtx(t), []string{nonDeferredIndexName}, WaitForIndexesDefault)
-	assert.NoError(t, readyErr, "Error validating index online")
+	require.NoError(t, n1qlStore.WaitForIndexesOnline(ctx, []string{deferredIndexName}, WaitForIndexesDefault))
+	require.NoError(t, n1qlStore.WaitForIndexesOnline(ctx, []string{nonDeferredIndexName}, WaitForIndexesDefault))
 
 	// Ensure no errors from no-op scenarios
-	alreadyBuiltErr := n1qlStore.BuildDeferredIndexes(TestCtx(t), []string{deferredIndexName, nonDeferredIndexName})
-	assert.NoError(t, alreadyBuiltErr, "Error building already built indexes")
-
-	emptySetErr := n1qlStore.BuildDeferredIndexes(TestCtx(t), []string{})
-	assert.NoError(t, emptySetErr, "Error building empty set")
+	assert.NoError(t, CreateAndBuildDeferredIndexes(ctx, n1qlStore, indexes), "Error building already built indexes")
+	assert.NoError(t, CreateAndBuildDeferredIndexes(ctx, n1qlStore, nil), "Error building empty set")
 }
 
 func TestCreateAndDropIndexErrors(t *testing.T) {

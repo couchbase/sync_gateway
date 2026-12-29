@@ -445,14 +445,6 @@ func (lds *LeakyDataStore) getN1QLStore() (N1QLStore, error) {
 	}
 	return n1qlStore, nil
 }
-func (lds *LeakyDataStore) BuildDeferredIndexes(ctx context.Context, indexSet []string) error {
-	n1qlStore, err := lds.getN1QLStore()
-	if err != nil {
-		return err
-	}
-	return n1qlStore.BuildDeferredIndexes(ctx, indexSet)
-}
-
 func (lds *LeakyDataStore) CreateIndex(ctx context.Context, indexName string, expression string, filterExpression string, options *N1qlIndexOptions) error {
 	n1qlStore, err := lds.getN1QLStore()
 	if err != nil {

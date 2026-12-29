@@ -89,10 +89,6 @@ func (cl *ClusterOnlyN1QLStore) BucketName() string {
 	return cl.bucketName
 }
 
-func (cl *ClusterOnlyN1QLStore) BuildDeferredIndexes(ctx context.Context, indexSet []string) error {
-	return BuildDeferredIndexes(ctx, cl, indexSet)
-}
-
 func (cl *ClusterOnlyN1QLStore) CreateIndex(ctx context.Context, indexName string, expression string, filterExpression string, options *N1qlIndexOptions) error {
 	return CreateIndex(ctx, cl, indexName, expression, filterExpression, options)
 }

@@ -53,7 +53,6 @@ type N1QLStore interface {
 	GetName() string
 	ScopeName() string
 	CollectionName() string
-	BuildDeferredIndexes(ctx context.Context, indexSet []string) error
 	CreateIndex(ctx context.Context, indexName string, expression string, filterExpression string, options *N1qlIndexOptions) error
 	CreateIndexIfNotExists(ctx context.Context, indexName string, expression string, filterExpression string, options *N1qlIndexOptions) error
 	CreatePrimaryIndex(ctx context.Context, indexName string, options *N1qlIndexOptions) error
@@ -243,42 +242,75 @@ func waitForIndexExistence(ctx context.Context, store N1QLStore, indexName strin
 	return nil
 }
 
-// BuildDeferredIndexes issues a build command for any deferred sync gateway indexes associated with the N1QLStore keyspace.
-func BuildDeferredIndexes(ctx context.Context, s N1QLStore, indexSet []string) error {
-	if len(indexSet) == 0 {
+// IndexDefinition is an index for CreateAndBuildDeferredIndexes to create and build.
+type IndexDefinition struct {
+	Name       string
+	Expression string
+	Filter     string
+	Options    *N1qlIndexOptions // DeferBuild should be set, so the index is built by the BUILD INDEX that follows.
+}
+
+// CreateAndBuildDeferredIndexes creates the given indexes if they don't exist, then builds them. Each retry does both.
+func CreateAndBuildDeferredIndexes(ctx context.Context, s N1QLStore, indexes []IndexDefinition) error {
+	if len(indexes) == 0 {
 		return nil
 	}
-
-	InfofCtx(ctx, KeyQuery, "Building deferred indexes: %v", indexSet)
-
-	// the provided indexes can be in a state that is not yet ready to take a build command
-	// there's a delay between the time of index creation and when it's actually found in the system:indexes table
-	// this results in buildIndexes returning a not found error for an index that was very recently created
+	// The create runs on every attempt because a BUILD can fail on an index that was never made: when two nodes send
+	// the same CREATE INDEX ... IF NOT EXISTS at once, the indexers can reject both while Query reports success to both.
 	worker := func() (shouldRetry bool, err error, value any) {
-		err = buildIndexes(ctx, s, indexSet)
+		if shouldRetry, err := createIndexes(ctx, s, indexes); err != nil {
+			return shouldRetry, err, nil
+		}
+		err = buildIndexes(ctx, s, indexes)
 		if IsIndexNotFoundError(err) {
+			// The index isn't in system:indexes yet, or its create was lost.
 			DebugfCtx(ctx, KeyQuery, "Index not found error when building indexes - will retry: %v", err)
-			return true, err, nil
+		} else if err != nil {
+			WarnfCtx(ctx, "Error building indexes - will retry: %v", err)
 		}
 		return err != nil, err, nil
 	}
-	// Initial retry 1 seconds, max wait 30s, waits up to 10m
-	sleeper := CreateMaxDoublingSleeperFunc(20, 1000, 30000)
-	err, _ := RetryLoop(ctx, "BuildDeferredIndexes", worker, sleeper)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	// Initial retry about 1s, doubling to about 30s, for 20 attempts. Jitter keeps nodes that start the same database
+	// from sending the same creates at the same moment, which is the race that loses a create.
+	sleeper := CreateMaxDoublingJitterSleeperFunc(20, time.Second, 30*time.Second)
+	err, _ := RetryLoop(ctx, "CreateAndBuildDeferredIndexes", worker, sleeper)
+	return err
 }
 
-// BuildIndexes executes a BUILD INDEX statement in the N1QLStore keyspace, using the form:
+// createIndexes sends CREATE INDEX ... IF NOT EXISTS for each index, so it is safe to repeat. An error that may clear
+// up doesn't stop the other indexes from being created, and is returned with shouldRetry set.
+func createIndexes(ctx context.Context, s N1QLStore, indexes []IndexDefinition) (shouldRetry bool, err error) {
+	var retryErrs []error
+	for _, index := range indexes {
+		InfofCtx(ctx, KeyQuery, "Creating index %s if it doesn't already exist", index.Name)
+		err := s.CreateIndexIfNotExists(ctx, index.Name, index.Expression, index.Filter, index.Options)
+		if err == nil || errors.Is(err, ErrIndexBackgroundRetry) {
+			continue
+		}
+		if strings.Contains(err.Error(), "syntax error") {
+			return false, RedactErrorf("Unable to install index %s: %v", MD(index.Name), err)
+		}
+		if strings.Contains(err.Error(), "not enough indexer nodes") {
+			return false, fmt.Errorf("Unable to create indexes with the specified number of replicas (%d).  Increase the number of index nodes, or modify 'num_index_replicas' in your Sync Gateway database config.", index.Options.NumReplica)
+		}
+		WarnfCtx(ctx, "Error creating index %s - will retry: %v", index.Name, err)
+		retryErrs = append(retryErrs, err)
+	}
+	return len(retryErrs) > 0, errors.Join(retryErrs...)
+}
+
+// buildIndexes executes a BUILD INDEX statement in the N1QLStore keyspace, using the form:
 //
 //	BUILD INDEX ON `bucket.Name`(`index1`, `index2`, ...)
-func buildIndexes(ctx context.Context, s N1QLStore, indexNames []string) error {
-	if len(indexNames) == 0 {
+func buildIndexes(ctx context.Context, s N1QLStore, indexes []IndexDefinition) error {
+	if len(indexes) == 0 {
 		return nil
 	}
+	indexNames := make([]string, 0, len(indexes))
+	for _, index := range indexes {
+		indexNames = append(indexNames, index.Name)
+	}
+	InfofCtx(ctx, KeyQuery, "Building deferred indexes: %v", indexNames)
 
 	// Not using strings.Join because we want to escape each index name
 	indexNameList := StringSliceToN1QLArray(indexNames, "`")
