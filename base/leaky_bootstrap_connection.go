@@ -29,6 +29,8 @@ type LeakyBootstrapConnectionConfig struct {
 	BeforeGetMetadataDocument func(bucket, key string) error
 	// AfterGetConfigBuckets runs after GetConfigBuckets, and its result replaces the bucket list.
 	AfterGetConfigBuckets func(buckets []string) []string
+	// BeforeWriteMetadataDocument runs before WriteMetadataDocument, to simulate a concurrent writer.
+	BeforeWriteMetadataDocument func(bucket, key string)
 }
 
 // NewLeakyBootstrapConnection creates a wrapper around a BootstrapConnection to support forced errors.
@@ -70,4 +72,12 @@ func (c *LeakyBootstrapConnection) GetConfigBuckets(ctx context.Context) ([]stri
 		return buckets, err
 	}
 	return c.config.AfterGetConfigBuckets(buckets), nil
+}
+
+// WriteMetadataDocument runs the BeforeWriteMetadataDocument callback, if there is one, and then writes the document.
+func (c *LeakyBootstrapConnection) WriteMetadataDocument(ctx context.Context, bucket, key string, cas uint64, valuePtr any) (uint64, error) {
+	if c.config.BeforeWriteMetadataDocument != nil {
+		c.config.BeforeWriteMetadataDocument(bucket, key)
+	}
+	return c.BootstrapConnection.WriteMetadataDocument(ctx, bucket, key, cas, valuePtr)
 }
