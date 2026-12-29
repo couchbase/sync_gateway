@@ -1630,6 +1630,10 @@ func (sc *StartupConfig) Validate(ctx context.Context, isEnterpriseEdition bool)
 		multiError = multiError.Append(fmt.Errorf("both TLS Key Path and TLS Cert Path must be provided when using client TLS. Disable client TLS by not providing either of these options"))
 	}
 
+	if sc.API.MaxRequestSize != nil && *sc.API.MaxRequestSize < 0 {
+		multiError = multiError.Append(fmt.Errorf("api.max_request_size (%d) must not be negative - use 0 for no limit", *sc.API.MaxRequestSize))
+	}
+
 	if sc.Auth.BcryptCost > 0 && (sc.Auth.BcryptCost < auth.DefaultBcryptCost || sc.Auth.BcryptCost > bcrypt.MaxCost) {
 		multiError = multiError.Append(fmt.Errorf("%v: %d outside allowed range: %d-%d", auth.ErrInvalidBcryptCost, sc.Auth.BcryptCost, auth.DefaultBcryptCost, bcrypt.MaxCost))
 	}

@@ -131,10 +131,11 @@ type APIConfig struct {
 	ReadHeaderTimeout  *base.ConfigDuration `json:"read_header_timeout,omitempty"  help:"The amount of time allowed to read request headers"`
 	IdleTimeout        *base.ConfigDuration `json:"idle_timeout,omitempty"         help:"The maximum amount of time to wait for the next request when keep-alives are enabled"`
 
-	Pretty             *bool `json:"pretty,omitempty"               help:"Pretty-print JSON responses"`
-	MaximumConnections uint  `json:"max_connections,omitempty"      help:"Max # of incoming HTTP connections to accept"`
-	CompressResponses  *bool `json:"compress_responses,omitempty"   help:"If false, disables compression of HTTP responses"`
-	HideProductVersion *bool `json:"hide_product_version,omitempty" help:"Whether product versions removed from Server headers and REST API responses"`
+	Pretty             *bool  `json:"pretty,omitempty"               help:"Pretty-print JSON responses"`
+	MaximumConnections uint   `json:"max_connections,omitempty"      help:"Max # of incoming HTTP connections to accept"`
+	MaxRequestSize     *int64 `json:"max_request_size,omitempty"     help:"Maximum size in bytes of an HTTP request body, as sent and after decompression. 0 for no limit"`
+	CompressResponses  *bool  `json:"compress_responses,omitempty"   help:"If false, disables compression of HTTP responses"`
+	HideProductVersion *bool  `json:"hide_product_version,omitempty" help:"Whether product versions removed from Server headers and REST API responses"`
 
 	HTTPS HTTPSConfig      `json:"https"`
 	CORS  *auth.CORSConfig `json:"cors,omitempty"`

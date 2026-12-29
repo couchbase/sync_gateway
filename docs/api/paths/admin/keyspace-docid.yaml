@@ -132,6 +132,8 @@ put:
       $ref: ../../components/responses.yaml#/Not-found
     '409':
       $ref: ../../components/responses.yaml#/Conflict
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '415':
       $ref: ../../components/responses.yaml#/Invalid-content-type
   tags:

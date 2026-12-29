@@ -68,6 +68,8 @@ put:
       $ref: ../../components/responses.yaml#/Unauthorized-database
     '412':
       $ref: ../../components/responses.yaml#/DB-config-precondition-failed
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Database Configuration
   operationId: put_keyspace-_config-sync

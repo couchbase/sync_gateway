@@ -65,6 +65,8 @@ put:
       $ref: ../../components/responses.yaml#/request-problem
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Database Configuration
   operationId: put_db-_config-audit
@@ -100,6 +102,8 @@ post:
       $ref: ../../components/responses.yaml#/request-problem
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Database Configuration
   operationId: post_db-_config-audit

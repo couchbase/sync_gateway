@@ -42,6 +42,8 @@ post:
                 type: string
     '404':
       $ref: ../../components/responses.yaml#/Not-found
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '502':
       description: Received invalid response from the Facebook verifier
       content:

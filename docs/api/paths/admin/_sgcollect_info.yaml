@@ -102,6 +102,8 @@ post:
                 default: started
     '400':
       $ref: ../../components/responses.yaml#/request-problem
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '500':
       description: An error occurred while trying to run sgcollect_info
       content:

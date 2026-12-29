@@ -45,6 +45,8 @@ post:
                       type: string
     '404':
       $ref: ../../components/responses.yaml#/Not-found
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Document
   operationId: post_keyspace-_revs_diff

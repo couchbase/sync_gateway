@@ -74,6 +74,8 @@ put:
       $ref: ../../components/responses.yaml#/Unauthorized-database
     '412':
       $ref: ../../components/responses.yaml#/DB-config-precondition-failed
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Database Configuration
   operationId: put_db-_config
@@ -105,6 +107,8 @@ post:
       $ref: ../../components/responses.yaml#/Unauthorized-database
     '412':
       $ref: ../../components/responses.yaml#/DB-config-precondition-failed
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Database Configuration
   operationId: post_db-_config

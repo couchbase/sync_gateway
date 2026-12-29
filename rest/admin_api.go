@@ -756,7 +756,7 @@ func (h *handler) handlePutConfig() error {
 	}
 
 	var config ServerPutConfig
-	err := base.WrapJSONUnknownFieldErr(ReadJSONFromMIMERawErr(h.rq.Header, h.requestBody, &config))
+	err := base.WrapJSONUnknownFieldErr(ReadJSONFromMIMERawErr(h.rq.Header, h.requestBody, &config, h.requestBody.sizeLimit))
 	if err != nil {
 		if pkgerrors.Cause(err) == base.ErrUnknownField {
 			return base.HTTPErrorf(http.StatusBadRequest, "Unable to configure given options at runtime: %v", err)
@@ -909,7 +909,7 @@ func (h *handler) handlePutDbConfig() (err error) {
 		auditFields[base.AuditFieldPayload] = configStr
 
 		var mapDbConfig map[string]any
-		err = ReadJSONFromMIMERawErr(h.rq.Header, io.NopCloser(bytes.NewReader(rawBytes)), &mapDbConfig)
+		err = ReadJSONFromMIMERawErr(h.rq.Header, io.NopCloser(bytes.NewReader(rawBytes)), &mapDbConfig, h.requestBody.sizeLimit)
 		if err != nil {
 			return err
 		}
@@ -926,7 +926,7 @@ func (h *handler) handlePutDbConfig() (err error) {
 			return base.HTTPErrorf(http.StatusForbidden, "not authorized to update field: %s", strings.Join(unknownFileKeys, ","))
 		}
 
-		err = ReadJSONFromMIMERawErr(h.rq.Header, io.NopCloser(bytes.NewReader(rawBytes)), &dbConfig)
+		err = ReadJSONFromMIMERawErr(h.rq.Header, io.NopCloser(bytes.NewReader(rawBytes)), &dbConfig, h.requestBody.sizeLimit)
 		if err != nil {
 			return err
 		}

@@ -42,6 +42,8 @@ post:
       description: Database will be brought online immediately or with the specified delay
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '503':
       description: An error occurred
       content:

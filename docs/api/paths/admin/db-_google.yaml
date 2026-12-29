@@ -42,6 +42,8 @@ post:
                 type: string
     '403':
       $ref: ../../components/responses.yaml#/Unauthorized-database
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
     '502':
       description: Received invalid response from the Google token verifier
       content:

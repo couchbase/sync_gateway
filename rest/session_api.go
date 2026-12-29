@@ -55,6 +55,10 @@ func (h *handler) handleSessionPOST() error {
 		return ErrLoginRequired
 	}
 	user, err := h.getUserFromSessionRequestBody()
+	// A body over the size limit must fail before the fallback below creates a session from the request's credentials.
+	if limitErr := h.requestBody.sizeLimitErr(); limitErr != nil {
+		return limitErr
+	}
 
 	ttl := defaultSessionTTL
 	if oneTime {

@@ -70,6 +70,8 @@ put:
       $ref: ../../components/responses.yaml#/Unauthorized-database
     '409':
       description: A conflict would result from updating this document revision.
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Document
   operationId: put_keyspace-_local-docid

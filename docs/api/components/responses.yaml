@@ -248,3 +248,15 @@ prometheus_metrics_responses:
     description: |-
       Successfully returned statistics.
       For detailed metrics descriptions, see [Prometheus Metrics](../manage/stats-monitoring-prometheus.html).
+Request-too-large:
+  description: |-
+    The request body is larger than the limit for this endpoint. With `Content-Encoding: gzip`, the limit also applies after decompression.
+
+    The limit is `api.max_request_size`, if set. Endpoints that can be called without credentials, such as `POST /{db}/_session`, accept at most 1 MiB. A gzip body also fails if it decompresses to more than 20 MiB and to more than 100 times its compressed size.
+  content:
+    application/json:
+      schema:
+        $ref: ./schemas.yaml#/HTTP-Error
+      example:
+        error: Request Entity Too Large
+        reason: Request body is larger than the maximum of 1048576 bytes for this endpoint

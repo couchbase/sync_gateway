@@ -67,6 +67,8 @@ post:
       $ref: ../../components/responses.yaml#/Unauthorized-database
     '409':
       $ref: ../../components/responses.yaml#/Conflict
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Database Security
   operationId: post_db-_role-

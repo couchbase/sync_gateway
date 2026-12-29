@@ -55,6 +55,8 @@ put:
       description: Successfully set runtime options
     '400':
       $ref: ../../components/responses.yaml#/request-problem
+    "413":
+      $ref: ../../components/responses.yaml#/Request-too-large
   tags:
     - Server
   operationId: put__config
