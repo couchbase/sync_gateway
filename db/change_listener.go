@@ -601,6 +601,7 @@ func (waiter *ChangeWaiter) Wait(ctx context.Context) uint32 {
 	} else if terminateCheckCountChanged {
 		return WaiterCheckTerminated
 	} else {
+		// Neither counter moved, so listener.Wait returned because the listener stopped. UpdateChannels keeps a removed key from looking like this.
 		return WaiterClosed
 	}
 }
@@ -659,7 +660,13 @@ func (waiter *ChangeWaiter) UpdateChannels(collectionID uint32, timedSet channel
 		updatedKeys = append(updatedKeys, waiter.userKeys...)
 	}
 	waiter.keys = updatedKeys
-
+	// A removed key may hold the count Wait last returned. If so, lower lastCounter to the remaining keys' count,
+	// so the next Wait doesn't return straight away because that count no longer matches lastCounter. Never raise
+	// it: a higher count means a key was stamped that this waiter hasn't woken for yet, and leaving lastCounter
+	// alone lets the next Wait wake for it.
+	if current := waiter.listener.currentCount(waiter.keys); current < waiter.lastCounter {
+		waiter.lastCounter = current
+	}
 }
 
 // Refresh user keys refreshes the waiter's userKeys (users and roles).  Required
