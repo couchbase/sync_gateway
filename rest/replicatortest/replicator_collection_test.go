@@ -23,6 +23,7 @@ import (
 	"github.com/couchbase/sync_gateway/rest"
 	"github.com/couchbase/sync_gateway/testing/assert"
 	"github.com/couchbase/sync_gateway/testing/require"
+	"github.com/couchbase/sync_gateway/testing/sgtest"
 )
 
 // TestActiveReplicatorMultiCollection is a test to get as much coverage of collections in ISGR as possible.
@@ -508,4 +509,59 @@ func TestReplicatorMissingCollections(t *testing.T) {
 			activeRT.WaitForReplicationStatus(replicationID, db.ReplicationStateError)
 		})
 	}
+}
+
+// TestActiveReplicatorOneShotWaitsForAllCollections makes sure that a one-shot replication only completes once every
+// collection has caught up, rather than when the first one does.
+func TestActiveReplicatorOneShotWaitsForAllCollections(t *testing.T) {
+	base.RequireNumTestBuckets(t, 2)
+	base.TestRequiresCollections(t)
+
+	const (
+		numCollections = 2
+		numDocs        = 50
+	)
+	sgrRunner := rest.NewSGRTestRunner(t)
+	sgrRunner.Run(func(t *testing.T) {
+		for _, direction := range []db.ActiveReplicatorDirection{db.ActiveReplicatorTypePull, db.ActiveReplicatorTypePush} {
+			for populated := 1; populated <= numCollections; populated++ {
+				t.Run(fmt.Sprintf("%s_docsInCollection%d", direction, populated), func(t *testing.T) {
+					passiveRT := rest.NewRestTesterMultipleCollections(t, nil, numCollections)
+					defer passiveRT.Close()
+					activeRT := rest.NewRestTesterMultipleCollections(t, nil, numCollections)
+					defer activeRT.Close()
+
+					source, target := passiveRT, activeRT
+					if direction == db.ActiveReplicatorTypePush {
+						source, target = activeRT, passiveRT
+					}
+					docPath := func(i int) string { return fmt.Sprintf("/{{.keyspace%d}}/doc%d", populated, i) }
+					for i := range numDocs {
+						rest.RequireStatus(t, source.SendAdminRequest(http.MethodPut, docPath(i), `{}`), http.StatusCreated)
+					}
+					source.WaitForPendingChanges()
+
+					ctx := activeRT.Context()
+					ar, err := db.NewActiveReplicator(ctx, &db.ActiveReplicatorConfig{
+						ID:                     sgtest.SafeDocumentName(t, t.Name()),
+						Direction:              direction,
+						RemoteDBURL:            adminDBURL(passiveRT),
+						ActiveDB:               &db.Database{DatabaseContext: activeRT.GetDatabase()},
+						ChangesBatchSize:       10, // several batches, so that the empty collection catches up first
+						ReplicationStatsMap:    dbReplicatorStats(t, activeRT.GetDatabase()),
+						CollectionsEnabled:     true,
+						SupportedBLIPProtocols: sgrRunner.SupportedSubprotocols,
+					})
+					require.NoError(t, err)
+					defer func() { assert.NoError(t, ar.Stop()) }()
+
+					require.NoError(t, ar.Start(ctx))
+					requireReplicatorState(t, ar, db.ReplicationStateStopped)
+					for i := range numDocs {
+						rest.RequireStatus(t, target.SendAdminRequest(http.MethodGet, docPath(i), ""), http.StatusOK)
+					}
+				})
+			}
+		}
+	})
 }

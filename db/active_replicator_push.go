@@ -253,8 +253,8 @@ func (apr *ActivePushReplicator) _startSendingChanges(bh *blipHandler, since Seq
 			apr.publishStatus()
 			return
 		}
-		if isComplete {
-			// On a normal completion, call complete for the replication
+		if isComplete && bh.collections.markCaughtUp(collectionCtx) {
+			// On a normal completion of every collection, call complete for the replication
 			apr.Complete()
 		}
 	}(apr.blipSender)
