@@ -75,6 +75,11 @@ var kUserFunctionConfig = FunctionsConfig{
 			Code:  `function(context, args) {context.requireAdmin(); return "OK";}`,
 			Allow: allowAll,
 		},
+		"sudo_call_require_admin": &FunctionConfig{
+			Type:  "javascript",
+			Code:  `function(context, args) {return context.admin.function("require_admin");}`,
+			Allow: allowAll,
+		},
 		"user_only": &FunctionConfig{
 			Type:  "javascript",
 			Code:  `function(context, args) {if (!context.user.name) throw "No user"; return context.user.name;}`,
@@ -190,6 +195,11 @@ func TestUserFunctions(t *testing.T) {
 
 	// Repeat the tests as user "alice":
 	t.Run("AsUser", func(t *testing.T) { testUserFunctionsAsUser(t, ctx, db) })
+
+	guest, err := db.Authenticator(ctx).GetUser("")
+	require.NoError(t, err)
+	db.SetUser(guest)
+	t.Run("AsGuest", func(t *testing.T) { testUserFunctionsAsGuest(t, ctx, db) })
 }
 
 // User function tests that work the same for admin and non-admin user:
@@ -327,6 +337,24 @@ func testUserFunctionsAsUser(t *testing.T, ctx context.Context, db *db.Database)
 
 	_, err = db.CallUserFunction(ctx, "villain_only", nil, true)
 	assertHTTPError(t, err, 403)
+}
+
+// User-function tests, run as the anonymous GUEST user, which has an empty name but is not an admin:
+func testUserFunctionsAsGuest(t *testing.T, ctx context.Context, db *db.Database) {
+	_, err := db.CallUserFunction(ctx, "require_admin", nil, true)
+	assertHTTPError(t, err, 403)
+
+	for _, name := range []string{"alice_only", "pevensies_only", "wonderland_only", "hero_only"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := db.CallUserFunction(ctx, name, nil, true)
+			assertHTTPError(t, err, 401)
+		})
+	}
+
+	// `context.admin` runs the called function as an admin, whoever the caller is:
+	result, err := db.CallUserFunction(ctx, "sudo_call_require_admin", nil, true)
+	assert.NoError(t, err)
+	assert.EqualValues(t, "OK", result)
 }
 
 // Test CRUD operations
