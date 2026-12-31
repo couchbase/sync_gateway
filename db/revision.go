@@ -434,6 +434,18 @@ func ParseRevID(ctx context.Context, revID string) (int, string) {
 	return generation, digest
 }
 
+// maxIncomingRevGeneration is far above the generation that any document reaches in practice.
+const maxIncomingRevGeneration = 1_000_000_000
+
+// validateIncomingRevID returns a 400 error if a revision ID supplied by a client can't be added to a rev tree.
+func validateIncomingRevID(revid string) error {
+	generation, _, err := parseRevID(revid)
+	if err != nil || generation > maxIncomingRevGeneration {
+		return base.HTTPErrorf(http.StatusBadRequest, "Invalid revision ID %q", revid)
+	}
+	return nil
+}
+
 // parseRevID splits a revision ID into generation number and hex digest. Returns an error if the revID is invalid.
 func parseRevID(revid string) (int, string, error) {
 	if revid == "" {
