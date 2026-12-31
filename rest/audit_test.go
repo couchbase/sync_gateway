@@ -869,6 +869,93 @@ func TestEffectiveUserID(t *testing.T) {
 	}
 }
 
+func TestAuditReplicationConfig(t *testing.T) {
+	rt := createAuditLoggingRestTester(t)
+	defer rt.Close()
+
+	dbConfig := rt.NewDbConfig()
+	dbConfig.Logging = &DbLoggingConfig{
+		Audit: &DbAuditLoggingConfig{
+			Enabled: new(true),
+			EnabledEvents: new([]uint{
+				uint(base.AuditIDISGRCreate),
+				uint(base.AuditIDISGRUpdate),
+			}),
+		},
+	}
+	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
+
+	testCases := []struct {
+		name            string
+		method          string
+		path            string
+		body            string
+		status          int
+		auditID         base.AuditID
+		expectedPayload string
+	}{
+		{
+			name:            "create",
+			method:          http.MethodPut,
+			path:            "/db/_replication/r1",
+			body:            `{"remote":"http://remote.example.com:4984/db","remote_username":"alice","remote_password":"password","direction":"pull","continuous":true,"initial_state":"stopped","collections_enabled":true}`,
+			status:          http.StatusCreated,
+			auditID:         base.AuditIDISGRCreate,
+			expectedPayload: `{"replication_id":"r1","remote":"http://remote.example.com:4984/db","remote_username":"alice","remote_password":"xxxxx","direction":"pull","continuous":true,"initial_state":"stopped","collections_enabled":true}`,
+		},
+		{
+			name:            "update filter",
+			method:          http.MethodPut,
+			path:            "/db/_replication/r1",
+			body:            `{"filter":"sync_gateway/bychannel","query_params":{"channels":["A"]}}`,
+			status:          http.StatusOK,
+			auditID:         base.AuditIDISGRUpdate,
+			expectedPayload: `{"replication_id":"r1","filter":"sync_gateway/bychannel","query_params":{"channels":["A"]}}`,
+		},
+		{
+			name:            "update credentials",
+			method:          http.MethodPost,
+			path:            "/db/_replication/",
+			body:            `{"replication_id":"r1","remote_username":"bob","Remote_Password":"password"}`,
+			status:          http.StatusOK,
+			auditID:         base.AuditIDISGRUpdate,
+			expectedPayload: `{"replication_id":"r1","remote_username":"bob","remote_password":"xxxxx"}`,
+		},
+		{
+			name:            "create with deprecated properties",
+			method:          http.MethodPut,
+			path:            "/db/_replication/r2",
+			body:            `{"remote":"http://remote.example.com:4984/db","username":"alice","password":"password","direction":"push","initial_state":"stopped","collections_enabled":true}`,
+			status:          http.StatusCreated,
+			auditID:         base.AuditIDISGRCreate,
+			expectedPayload: `{"replication_id":"r2","remote":"http://remote.example.com:4984/db","username":"alice","password":"xxxxx","direction":"push","initial_state":"stopped","collections_enabled":true}`,
+		},
+		{
+			name:            "create with userinfo",
+			method:          http.MethodPut,
+			path:            "/db/_replication/r3",
+			body:            `{"remote":"http://alice:password@remote.example.com:4984/db","direction":"pull","initial_state":"stopped","collections_enabled":true}`,
+			status:          http.StatusCreated,
+			auditID:         base.AuditIDISGRCreate,
+			expectedPayload: `{"replication_id":"r3","remote":"http://alice:xxxxx@remote.example.com:4984/db","direction":"pull","initial_state":"stopped","collections_enabled":true}`,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			output := base.AuditLogContents(t, func(t testing.TB) {
+				RequireStatus(t, rt.SendAdminRequest(tc.method, tc.path, tc.body), tc.status)
+			})
+			events := jsonLines(t, output)
+			require.Len(t, events, 1)
+			assert.Equal(t, tc.auditID.String(), fmt.Sprint(events[0][base.AuditFieldID]))
+			payload, ok := events[0][base.AuditFieldPayload].(string)
+			require.True(t, ok)
+			assert.JSONEq(t, tc.expectedPayload, payload)
+			rt.WaitForReplicationStatus("r1", db.ReplicationStateStopped)
+		})
+	}
+}
+
 func TestAuditDocumentRead(t *testing.T) {
 	rt := createAuditLoggingRestTester(t)
 	defer rt.Close()
