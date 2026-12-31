@@ -947,6 +947,60 @@ func TestOpenIDConnectAuthCodeFlow(t *testing.T) {
 	}
 }
 
+// TestOIDCAuthCodeFlowLogging checks what's logged for the callback and refresh requests.
+func TestOIDCAuthCodeFlowLogging(t *testing.T) {
+	base.SetUpTestLogging(t, base.LevelInfo, base.KeyAll)
+
+	mockAuthServer, err := newMockAuthServer()
+	require.NoError(t, err)
+	mockAuthServer.Start()
+	defer mockAuthServer.Shutdown()
+
+	const providerName = "foo"
+	providers := auth.OIDCProviderMap{
+		providerName: mockProviderWith(providerName, mockProviderRegister{}, mockProviderIncludeAccessToken{}, mockProviderUserPrefix{"foo"}),
+	}
+	mockAuthServer.options.issuer = mockAuthServer.URL + "/" + providerName
+	refreshProviderConfig(providers, mockAuthServer.URL)
+
+	rt := NewRestTester(t, &RestTesterConfig{DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
+		OIDCConfig: &auth.OIDCOptions{Providers: providers, DefaultProvider: new(providerName)},
+	}}})
+	defer rt.Close()
+	mockSyncGateway := httptest.NewServer(rt.TestPublicHandler())
+	defer mockSyncGateway.Close()
+
+	jar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	client := &http.Client{Jar: jar}
+
+	requireExpectedLogs := func(t *testing.T, grantType grantType, path string) OIDCTokenResponse {
+		mockAuthServer.options.grantType = grantType
+		var tokens OIDCTokenResponse
+		logs := base.CaptureConsoleLogs(t, func() {
+			response, err := client.Get(mockSyncGateway.URL + path)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, response.Body.Close()) }()
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.NoError(t, base.JSONDecoder(response.Body).Decode(&tokens))
+		})
+		require.NotEmpty(t, tokens.IDToken)
+		require.NotEmpty(t, tokens.AccessToken)
+		require.Contains(t, logs, "Obtained token from Authorization Server for provider "+base.UD(providerName).Redact())
+		// assert.NotContains would print all of the logs on failure.
+		assert.False(t, strings.Contains(logs, tokens.IDToken), "unexpected id_token")
+		assert.False(t, strings.Contains(logs, tokens.AccessToken), "unexpected access_token")
+		if tokens.RefreshToken != "" {
+			assert.False(t, strings.Contains(logs, tokens.RefreshToken), "unexpected refresh_token")
+		}
+		return tokens
+	}
+
+	tokens := requireExpectedLogs(t, grantTypeAuthCode, "/db/_oidc?provider=foo&offline=true")
+	require.NotEmpty(t, tokens.RefreshToken)
+	requireExpectedLogs(t, grantTypeRefreshToken, "/db/_oidc_refresh?refresh_token="+url.QueryEscape(tokens.RefreshToken))
+}
+
 // assertHttpResponse asserts the forceError against HTTP response.
 func assertHttpResponse(t *testing.T, response *http.Response, forceError forceError) {
 	t.Helper()
