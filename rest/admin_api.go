@@ -210,6 +210,8 @@ func (h *handler) handleCreateDB() error {
 	return base.HTTPErrorf(http.StatusCreated, "created")
 }
 
+var errInvalidCreateDBBody = base.HTTPErrorf(http.StatusBadRequest, "Unable to read database config: invalid JSON or undefined environment variable")
+
 // getAuthScopeHandleCreateDB determines the auth scope for a PUT /{db}/ request.
 // This is a special case because we don't have a database initialized yet, so we need to infer the bucket from db config.
 func getAuthScopeHandleCreateDB(ctx context.Context, h *handler) (bucketName string, err error) {
@@ -227,15 +229,17 @@ func getAuthScopeHandleCreateDB(ctx context.Context, h *handler) (bucketName str
 		Bucket string `json:"bucket"`
 	}
 
+	// Variables have to be expanded here, so that permissions are checked on the same bucket that the handler will use.
 	bodyJSON, err = sanitiseConfig(ctx, bodyJSON, h.server.Config.Unsupported.AllowDbConfigEnvVars)
 	if err != nil {
-		return "", err
+		base.InfofCtx(ctx, base.KeyAuth, "Unable to expand environment variables in database config: %v", base.UD(err))
+		return "", errInvalidCreateDBBody
 	}
 
 	d := base.JSONDecoder(bytes.NewBuffer(bodyJSON))
-	err = d.Decode(&dbConfigBody)
-	if err != nil {
-		return "", err
+	if err := d.Decode(&dbConfigBody); err != nil {
+		// The decoder's error can quote the expanded body, so it's not safe to log either.
+		return "", errInvalidCreateDBBody
 	}
 
 	if dbConfigBody.Bucket == "" {
