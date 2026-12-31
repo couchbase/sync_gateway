@@ -11,6 +11,7 @@ package rest
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -199,5 +200,30 @@ func forceSequenceJump(rt *RestTester, docID string, sequenceOffset uint64) DocV
 	return DocVersion{
 		RevTreeID: lastRevTreeID,
 		CV:        cv,
+	}
+}
+
+func TestBlipMessageBodySize(t *testing.T) {
+	const megabyte = 1024 * 1024
+	testCases := []struct {
+		size      int
+		errorCode string // empty if the connection is closed without a response
+	}{
+		{size: 0, errorCode: "404"},
+		{size: megabyte, errorCode: "404"},
+		{size: 40 * megabyte, errorCode: "404"},
+		{size: 65 * megabyte},
+	}
+	for _, tc := range testCases {
+		t.Run(strconv.Itoa(tc.size), func(t *testing.T) {
+			bt := NewBlipTesterFromSpec(t, BlipTesterSpec{GuestEnabled: true})
+			defer bt.Close()
+			rq := bt.newRequest()
+			rq.SetProfile("unknown")
+			rq.SetCompressed(true)
+			rq.SetBody(make([]byte, tc.size))
+			bt.Send(rq)
+			require.Equal(t, tc.errorCode, rq.Response().Properties["Error-Code"])
+		})
 	}
 }
