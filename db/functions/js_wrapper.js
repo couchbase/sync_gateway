@@ -38,13 +38,11 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
         },
 
         requireAdmin: function() {
-            if (!this.user.name)  return;  // user is admin
             throw("HTTP: 403 Forbidden");
         },
 
         requireUser: function(name) {
             var userName = this.user.name;
-            if (!userName)  return;  // user is admin
             var allowed;
             if (Array.isArray(name)) {
                 allowed = (name.indexOf(userName) != -1);
@@ -57,7 +55,6 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
 
         requireRole: function(role) {
             var userRoles = this.user.roles;
-            if (!userRoles)  return;  // user is admin
             if (Array.isArray(role)) {
                 for (var i = 0; i < role.length; ++i) {
                     if (userRoles[role[i]] !== undefined)
@@ -72,7 +69,6 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
 
         requireAccess: function(channel) {
             var userChannels = this.user.channels;
-            if (!userChannels)  return;  // user is admin
             if (Array.isArray(channel)) {
                 for (var i = 0; i < channel.length; ++i) {
                     if (userChannels.indexOf(channel[i]) != -1)
@@ -105,12 +101,16 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
 
 
     // Return the JS function that will be invoked repeatedly by the runner:
-    return function (userInfo, arg) {
+    return function (userInfo, arg, isAdmin) {
         var context = Object.create(Context);
         context.user = Object.create(Context.user);
         context.user.name = userInfo.name;
         context.user.roles = userInfo.roles;
         context.user.channels = userInfo.channels;
+        // `isAdmin` must stay local to this function, where userFn can't see or change it.
+        if (isAdmin === true) {
+            context.requireAdmin = context.requireUser = context.requireRole = context.requireAccess = function() {};
+        }
         return userFn(context, arg);
     };
 }()
