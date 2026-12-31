@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -831,14 +832,8 @@ func TestEffectiveUserID(t *testing.T) {
 		headerUser   = "user"
 		headerDomain = "domain"
 		cnfDomain    = "myDomain"
-		cnfUser      = "bob"
-		realUser     = "alice"
 		realDomain   = "sgw"
 	)
-	reqHeaders := map[string]string{
-		"user_header":   fmt.Sprintf(`{"%s": "%s", "%s":"%s"}`, headerDomain, cnfDomain, headerUser, cnfUser),
-		"Authorization": GetBasicAuthHeader(t, realUser, RestTesterDefaultUserPassword),
-	}
 
 	rt := NewRestTester(t, &RestTesterConfig{
 		GuestEnabled:     true,
@@ -851,21 +846,42 @@ func TestEffectiveUserID(t *testing.T) {
 	})
 	defer rt.Close()
 	RequireStatus(t, rt.CreateDatabase("db", rt.NewDbConfig()), http.StatusCreated)
-	rt.CreateUser(realUser, nil)
 
-	action := func(t testing.TB) {
-		RequireStatus(t, rt.SendRequestWithHeaders(http.MethodGet, "/{{.db}}/", "", reqHeaders), http.StatusOK)
+	testCases := []struct {
+		name     string
+		realUser string
+		cnfUser  string
+	}{
+		{name: "simple", realUser: "alice", cnfUser: "bob"},
+		{name: "email", realUser: "alice@example.com", cnfUser: "bob@example.com"},
+		{name: "full name", realUser: "Alice Smith", cnfUser: "Bob O'Neil"},
+		{name: "nickname", realUser: `Alice "Al" Smith`, cnfUser: `Bob "Bobby" Jones`},
+		{name: "windows domain", realUser: `EXAMPLE\alice`, cnfUser: `EXAMPLE\bob`},
+		{name: "multiple lines", realUser: "Alice\nSmith", cnfUser: "Bob\nJones"},
+		{name: "non-ascii", realUser: "Zoë", cnfUser: "Łukasz"},
 	}
-	output := base.AuditLogContents(t, action)
-	events := jsonLines(t, output)
-
-	for _, event := range events {
-		effective := event[base.AuditEffectiveUserID].(map[string]any)
-		assert.Equal(t, cnfDomain, effective[base.AuditFieldEffectiveUserIDDomain])
-		assert.Equal(t, cnfUser, effective[base.AuditFieldEffectiveUserIDUser])
-		realUserEvent := event[base.AuditFieldRealUserID].(map[string]any)
-		assert.Equal(t, realDomain, realUserEvent[base.AuditFieldRealUserIDDomain])
-		assert.Equal(t, realUser, realUserEvent[base.AuditFieldRealUserIDUser])
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt.CreateUser(url.PathEscape(tc.realUser), nil)
+			reqHeaders := map[string]string{
+				"user_header":   string(base.MustJSONMarshal(t, map[string]string{headerDomain: cnfDomain, headerUser: tc.cnfUser})),
+				"Authorization": GetBasicAuthHeader(t, tc.realUser, RestTesterDefaultUserPassword),
+			}
+			output := base.AuditLogContents(t, func(t testing.TB) {
+				RequireStatus(t, rt.SendRequestWithHeaders(http.MethodGet, "/{{.db}}/", "", reqHeaders), http.StatusOK)
+			})
+			for _, event := range jsonLines(t, output) {
+				assert.NotNil(t, event[base.AuditFieldID])
+				assert.Equal[any](t, map[string]any{
+					base.AuditFieldEffectiveUserIDDomain: cnfDomain,
+					base.AuditFieldEffectiveUserIDUser:   tc.cnfUser,
+				}, event[base.AuditEffectiveUserID])
+				assert.Equal[any](t, map[string]any{
+					base.AuditFieldRealUserIDDomain: realDomain,
+					base.AuditFieldRealUserIDUser:   tc.realUser,
+				}, event[base.AuditFieldRealUserID])
+			}
+		})
 	}
 }
 
