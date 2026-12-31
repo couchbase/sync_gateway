@@ -1885,17 +1885,8 @@ func (db *DatabaseCollectionWithUser) PutExistingRevWithConflictResolution(ctx c
 		}
 
 		// Add all the new-to-me revisions to the rev tree:
-		for i := currentRevIndex - 1; i >= 0; i-- {
-			err := doc.History.addRevision(ctx, newDoc.ID,
-				RevInfo{
-					ID:      docHistory[i],
-					Parent:  parent,
-					Deleted: i == 0 && newDoc.Deleted})
-
-			if err != nil {
-				return nil, nil, false, nil, err
-			}
-			parent = docHistory[i]
+		if err := doc.addNewerRevisionsToRevTreeHistory(ctx, newDoc, currentRevIndex, parent, docHistory); err != nil {
+			return nil, nil, false, nil, err
 		}
 
 		// Process the attachments, replacing bodies with digests.
@@ -4384,6 +4375,9 @@ func (doc *Document) alignRevTreeHistoryForHLVWrite(ctx context.Context, db *Dat
 func (doc *Document) addNewerRevisionsToRevTreeHistory(ctx context.Context, newDoc *Document, currentRevIndex int, parent string, docHistory []string) error {
 	// currentRevIndex here is the index of the incoming rev tree list to start from.
 	for i := currentRevIndex - 1; i >= 0; i-- {
+		if err := validateIncomingRevID(docHistory[i]); err != nil {
+			return err
+		}
 		err := doc.History.addRevision(ctx, newDoc.ID,
 			RevInfo{
 				ID:      docHistory[i],

@@ -1667,3 +1667,49 @@ func TestInvalidRevTreePullRenamedRevReplacementOrNoRev(t *testing.T) {
 		})
 	}
 }
+
+func TestPushRevTreeHistory(t *testing.T) {
+	const docID = "doc"
+	testCases := []struct {
+		name      string
+		rev       string
+		history   string
+		errorCode string
+	}{
+		{name: "next generation", rev: "2-b", history: "1-a"},
+		{name: "several generations", rev: "4-d", history: "3-c,2-b,1-a"},
+		{name: "skipped generations", rev: "1000-d", history: "1-a"},
+		{name: "existing history unordered", rev: "2-b", history: "1-a,abc"},
+		{name: "no generation in history", rev: "3-c", history: "abc,1-a", errorCode: "400"},
+		{name: "empty history entry", rev: "3-c", history: ",1-a", errorCode: "400"},
+		{name: "zero generation in history", rev: "3-c", history: "0-b,1-a", errorCode: "400"},
+		{name: "generation out of range", rev: "9223372036854775807-b", history: "1-a", errorCode: "400"},
+		{name: "generation out of range in history", rev: "9223372036854775807-c", history: "9223372036854775806-b,1-a", errorCode: "400"},
+		{name: "generation not an int", rev: "99999999999999999999-b", history: "1-a", errorCode: "400"},
+	}
+	for _, protocol := range []string{db.CBMobileReplicationV3.SubprotocolString(), db.CBMobileReplicationV4.SubprotocolString()} {
+		for _, tc := range testCases {
+			t.Run(protocol+" "+tc.name, func(t *testing.T) {
+				bt := NewBlipTesterFromSpec(t, BlipTesterSpec{GuestEnabled: true, blipProtocols: []string{protocol}})
+				defer bt.Close()
+				rt := bt.restTester
+				bt.SendRev(docID, "1-a", []byte(`{"key":"val"}`), blip.Properties{})
+
+				rq := bt.newRevMessage(docID, tc.rev, []byte(`{"key":"val2"}`), blip.Properties{db.RevMessageHistory: tc.history})
+				bt.Send(rq)
+				require.Equal(t, tc.errorCode, rq.Response().Properties["Error-Code"])
+
+				doc := rt.GetDocument(docID)
+				if tc.errorCode != "" {
+					require.Equal(t, "1-a", doc.GetRevTreeID())
+					require.Len(t, doc.History, 1)
+				} else {
+					require.Equal(t, tc.rev, doc.GetRevTreeID())
+				}
+				// the document can still be updated
+				version, _ := rt.GetDoc(docID)
+				rt.UpdateDoc(docID, version, `{"key":"val3"}`)
+			})
+		}
+	}
+}
