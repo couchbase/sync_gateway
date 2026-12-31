@@ -109,6 +109,7 @@ type handler struct {
 	sgcollect             bool // is called by sgcollect
 }
 
+// Errors are sent to an authenticated caller who may not be authorized, so must not include any expanded config.
 type authScopeFunc func(context.Context, *handler) (string, error)
 
 type handlerPrivs int
@@ -583,9 +584,17 @@ func (h *handler) validateAndWriteHeaders(method handlerMethod, accessPermission
 			return base.HTTPErrorf(http.StatusInternalServerError, "")
 		}
 		if h.authScopeFunc != nil {
+			// authScopeFunc processes the request body, so don't run it for a caller with invalid credentials.
+			authenticated, err := h.checkAdminAuthenticationOnly()
+			if err != nil {
+				return err
+			}
+			if !authenticated {
+				return ErrInvalidLogin
+			}
 			authScope, err = h.authScopeFunc(h.ctx(), h)
 			if err != nil {
-				return base.HTTPErrorf(http.StatusInternalServerError, "Unable to read body: %v", err)
+				return err
 			}
 			if authScope == "" {
 				return base.HTTPErrorf(http.StatusBadRequest, "Unable to determine auth scope for endpoint")
@@ -1197,6 +1206,9 @@ func (h *handler) checkAdminAuthenticationOnly() (bool, error) {
 	if statusCode == http.StatusUnauthorized {
 		base.Audit(h.ctx(), base.AuditIDAdminUserAuthenticationFailed, base.AuditFields{base.AuditFieldUserName: username})
 		return false, nil
+	}
+	if statusCode >= http.StatusInternalServerError {
+		return false, base.HTTPErrorf(http.StatusInternalServerError, "Unable to check credentials: Couchbase Server returned status %d", statusCode)
 	}
 
 	return true, nil
