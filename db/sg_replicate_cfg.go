@@ -150,7 +150,7 @@ type ReplicationCfg struct {
 // ReplicationUpsertConfig is used for operations that support upsert of a subset of replication properties.
 type ReplicationUpsertConfig struct {
 	ID                     string   `json:"replication_id"`
-	Remote                 *string  `json:"remote"`
+	Remote                 *string  `json:"remote,omitempty"`
 	CollectionsEnabled     *bool    `json:"collections_enabled,omitempty"`
 	CollectionsLocal       []string `json:"collections_local,omitempty"`
 	CollectionsRemote      []string `json:"collections_remote,omitempty"`
@@ -158,14 +158,14 @@ type ReplicationUpsertConfig struct {
 	Password               *string  `json:"password,omitempty"` // Deprecated
 	RemoteUsername         *string  `json:"remote_username,omitempty"`
 	RemotePassword         *string  `json:"remote_password,omitempty"`
-	Direction              *string  `json:"direction"`
+	Direction              *string  `json:"direction,omitempty"`
 	ConflictResolutionType *string  `json:"conflict_resolution_type,omitempty"`
 	ConflictResolutionFn   *string  `json:"custom_conflict_resolver,omitempty"`
 	PurgeOnRemoval         *bool    `json:"purge_on_removal,omitempty"`
 	DeltaSyncEnabled       *bool    `json:"enable_delta_sync,omitempty"`
 	MaxBackoff             *int     `json:"max_backoff_time,omitempty"`
 	InitialState           *string  `json:"initial_state,omitempty"`
-	Continuous             *bool    `json:"continuous"`
+	Continuous             *bool    `json:"continuous,omitempty"`
 	Filter                 *string  `json:"filter,omitempty"`
 	QueryParams            any      `json:"query_params,omitempty"`
 	Adhoc                  *bool    `json:"adhoc,omitempty"`
@@ -390,6 +390,21 @@ func (rc *ReplicationConfig) Redacted(ctx context.Context) *ReplicationConfig {
 		config.RemotePassword = base.RedactedStr
 	}
 	config.Remote = base.RedactBasicAuthURLPassword(ctx, config.Remote)
+	return &config
+}
+
+// Redacted returns a copy of the config with the passwords and any password in the remote URL replaced with xxxxx.
+func (rc *ReplicationUpsertConfig) Redacted(ctx context.Context) *ReplicationUpsertConfig {
+	config := *rc
+	if base.ValDefault(config.Password, "") != "" {
+		config.Password = new(base.RedactedStr)
+	}
+	if base.ValDefault(config.RemotePassword, "") != "" {
+		config.RemotePassword = new(base.RedactedStr)
+	}
+	if config.Remote != nil {
+		config.Remote = new(base.RedactBasicAuthURLPassword(ctx, *config.Remote))
+	}
 	return &config
 }
 

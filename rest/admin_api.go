@@ -2499,7 +2499,11 @@ func (h *handler) putReplication() error {
 	if err != nil {
 		return err
 	}
-	auditFields := base.AuditFields{base.AuditFieldReplicationID: replicationConfig.ID, base.AuditFieldPayload: string(body)}
+	payload, err := base.JSONMarshal(replicationConfig.Redacted(h.ctx()))
+	if err != nil {
+		base.WarnfCtx(h.ctx(), "Error marshalling replication config for audit logging: %v", err)
+	}
+	auditFields := base.AuditFields{base.AuditFieldReplicationID: replicationConfig.ID, base.AuditFieldPayload: string(payload)}
 	if created {
 		h.writeStatus(http.StatusCreated, "Created")
 		base.Audit(h.ctx(), base.AuditIDISGRCreate, auditFields)
