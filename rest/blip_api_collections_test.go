@@ -10,6 +10,7 @@ package rest
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"testing"
@@ -361,4 +362,64 @@ func TestBlipReplicationMultipleCollectionsMismatchedDocSizes(t *testing.T) {
 			collectionClient.UnsubPullChanges()
 		}
 	})
+}
+
+func TestBlipRequestErrors(t *testing.T) {
+	base.TestRequiresCollections(t)
+
+	rt := NewRestTester(t, &RestTesterConfig{
+		DatabaseConfig: &DatabaseConfig{DbConfig: DbConfig{
+			Unsupported: &db.UnsupportedOptions{ConnectedClient: true},
+		}},
+	})
+	defer rt.Close()
+	rt.CreateUser("alice", nil)
+	bt := NewBlipTesterFromSpecWithRT(rt, &BlipTesterSpec{connectingUsername: "alice"})
+	defer bt.Close()
+
+	testCases := []struct {
+		name       string
+		profile    string
+		properties blip.Properties
+		body       string
+		errorCode  string
+	}{
+		{name: "unknown checkpoint", profile: db.MessageGetCheckpoint, properties: blip.Properties{db.BlipCollection: "0", "client": "c"}, errorCode: "404"},
+		{name: "collection not an int", profile: db.MessageGetCheckpoint, properties: blip.Properties{db.BlipCollection: "a", "client": "c"}, errorCode: "400"},
+		{name: "collection above range", profile: db.MessageGetCheckpoint, properties: blip.Properties{db.BlipCollection: "1", "client": "c"}, errorCode: "400"},
+		{name: "collection below range", profile: db.MessageGetCheckpoint, properties: blip.Properties{db.BlipCollection: "-1", "client": "c"}, errorCode: "400"},
+
+		{name: "proposeChanges", profile: db.MessageProposeChanges, body: `[["doc","1-a"],["doc2","2-b","1-a"]]`},
+		{name: "proposeChanges empty entry", profile: db.MessageProposeChanges, body: `[[]]`, errorCode: "400"},
+		{name: "proposeChanges no rev", profile: db.MessageProposeChanges, body: `[["doc"]]`, errorCode: "400"},
+		{name: "proposeChanges docID type", profile: db.MessageProposeChanges, body: `[[1,"1-a"]]`, errorCode: "400"},
+		{name: "proposeChanges rev type", profile: db.MessageProposeChanges, body: `[["doc",1]]`, errorCode: "400"},
+		{name: "proposeChanges parent rev type", profile: db.MessageProposeChanges, body: `[["doc","2-b",1]]`, errorCode: "400"},
+
+		{name: "changes", profile: db.MessageChanges, body: `[[1,"doc","1-a"],[2,"doc2","1-a",0]]`},
+		{name: "changes empty entry", profile: db.MessageChanges, body: `[[]]`, errorCode: "400"},
+		{name: "changes no rev", profile: db.MessageChanges, body: `[[1,"doc"]]`, errorCode: "400"},
+		{name: "changes docID type", profile: db.MessageChanges, body: `[[1,2,"1-a"]]`, errorCode: "400"},
+		{name: "changes rev type", profile: db.MessageChanges, body: `[[1,"doc",null]]`, errorCode: "400"},
+
+		{name: "function without name", profile: db.MessageFunction, body: `{}`, errorCode: "400"},
+		{name: "unknown function", profile: db.MessageFunction, properties: blip.Properties{db.QueryName: "f"}, body: `{}`, errorCode: "403"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rq := bt.newRequest()
+			rq.SetProfile(tc.profile)
+			rq.Properties[db.ChangesMessageIgnoreNoConflicts] = "true"
+			maps.Copy(rq.Properties, tc.properties)
+			rq.SetBody([]byte(tc.body))
+			bt.Send(rq)
+			resp := rq.Response()
+			body, err := resp.Body()
+			require.NoError(t, err)
+			require.Equal(t, tc.errorCode, resp.Properties["Error-Code"], "%s", body)
+			if tc.errorCode != "" {
+				require.Equal(t, "HTTP", resp.Properties["Error-Domain"])
+			}
+		})
+	}
 }
