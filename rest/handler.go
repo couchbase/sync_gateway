@@ -1041,7 +1041,7 @@ func (h *handler) setUserForPublicAuth(dbCtx *db.DatabaseContext) (base.AuditFie
 		* and the username and password match those in the oidc default provider config
 		* then authorize this request
 		 */
-		if strings.HasSuffix(h.rq.URL.Path, "/_oidc_testing/token") && dbCtx.Options.UnsupportedOptions.OidcTestProviderEnabled() {
+		if dbCtx.Options.OIDCOptions != nil && strings.HasSuffix(h.rq.URL.Path, "/_oidc_testing/token") && dbCtx.Options.UnsupportedOptions.OidcTestProviderEnabled() {
 			if username, password := h.getBasicAuth(); username != "" && password != "" {
 				provider := dbCtx.Options.OIDCOptions.Providers.GetProviderForIssuer(h.ctx(), issuerUrlForDB(h, dbCtx.Name), testProviderAudiences)
 				if provider != nil && provider.ValidationKey != nil {

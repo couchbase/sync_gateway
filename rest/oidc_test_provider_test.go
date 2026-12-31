@@ -528,6 +528,43 @@ func TestOidcTestProviderRequiresOptIn(t *testing.T) {
 	}
 }
 
+func TestOidcTestProviderWithLocalJWT(t *testing.T) {
+	rt := NewRestTester(t, &RestTesterConfig{PersistentConfig: true})
+	defer rt.Close()
+
+	dbConfig := rt.NewDbConfig()
+	dbConfig.Unsupported = &db.UnsupportedOptions{OidcTestProvider: &db.OidcTestProviderOptions{Enabled: true}}
+	dbConfig.LocalJWTConfig = auth.LocalJWTConfig{
+		"local": auth.LocalJWTAuthConfig{
+			JWTConfigCommon: auth.JWTConfigCommon{
+				Issuer:   "http://issuer.example.com",
+				ClientID: new("client"),
+			},
+			Algorithms: []string{"RS256"},
+			JWKSURI:    "http://issuer.example.com/jwks",
+		},
+	}
+	RequireStatus(t, rt.CreateDatabase("db", dbConfig), http.StatusCreated)
+	rt.CreateUser("alice", nil)
+
+	const body = "grant_type=authorization_code&code=YQ=="
+	for _, path := range []string{"/db/", "/db/_oidc_testing/token"} {
+		t.Run(path, func(t *testing.T) {
+			method := http.MethodPost
+			if path == "/db/" {
+				method = http.MethodGet
+			}
+			for _, username := range []string{"client", "bob"} {
+				headers := map[string]string{
+					"Authorization": GetBasicAuthHeader(t, username, "password"),
+					"Content-Type":  "application/x-www-form-urlencoded",
+				}
+				RequireStatus(t, rt.SendRequestWithHeaders(method, path, body, headers), http.StatusUnauthorized)
+			}
+		})
+	}
+}
+
 // parseAuthURL returns the authentication URL extracted from user consent form.
 func parseAuthURL(html string) string {
 	re := regexp.MustCompile(`<form action="(.+)" method`)
