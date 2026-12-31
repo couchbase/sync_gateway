@@ -9,6 +9,7 @@
 package replicatortest
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/couchbase/sync_gateway/base"
 	"github.com/couchbase/sync_gateway/db"
@@ -519,16 +523,38 @@ func TestActiveReplicatorOneShotWaitsForAllCollections(t *testing.T) {
 
 	const (
 		numCollections = 2
-		numDocs        = 50
+		numDocs        = 10
 	)
 	sgrRunner := rest.NewSGRTestRunner(t)
 	sgrRunner.Run(func(t *testing.T) {
 		for _, direction := range []db.ActiveReplicatorDirection{db.ActiveReplicatorTypePull, db.ActiveReplicatorTypePush} {
 			for populated := 1; populated <= numCollections; populated++ {
 				t.Run(fmt.Sprintf("%s_docsInCollection%d", direction, populated), func(t *testing.T) {
-					passiveRT := rest.NewRestTesterMultipleCollections(t, nil, numCollections)
+					var blockQueries atomic.Bool
+					feedBlocked, releaseFeed := make(chan struct{}), make(chan struct{})
+					signalBlocked, release := sync.OnceFunc(func() { close(feedBlocked) }), sync.OnceFunc(func() { close(releaseFeed) })
+					waitForRelease := func() error {
+						if blockQueries.Load() {
+							signalBlocked()
+							<-releaseFeed
+						}
+						return nil
+					}
+					sourceConfig := &rest.RestTesterConfig{LeakyBucketConfig: &base.LeakyBucketConfig{
+						QueryCallback: func(string, string, map[string]any) error { return waitForRelease() },
+						N1QLQueryCallback: func(context.Context, string, map[string]any, base.ConsistencyMode, bool) error {
+							return waitForRelease()
+						},
+					}}
+					var passiveConfig, activeConfig *rest.RestTesterConfig
+					if direction == db.ActiveReplicatorTypePush {
+						activeConfig = sourceConfig
+					} else {
+						passiveConfig = sourceConfig
+					}
+					passiveRT := rest.NewRestTesterMultipleCollections(t, passiveConfig, numCollections)
 					defer passiveRT.Close()
-					activeRT := rest.NewRestTesterMultipleCollections(t, nil, numCollections)
+					activeRT := rest.NewRestTesterMultipleCollections(t, activeConfig, numCollections)
 					defer activeRT.Close()
 
 					source, target := passiveRT, activeRT
@@ -541,21 +567,34 @@ func TestActiveReplicatorOneShotWaitsForAllCollections(t *testing.T) {
 					}
 					source.WaitForPendingChanges()
 
+					// Only cache the changes of the empty collection, so that the feed of the populated one has to query.
+					source.GetDatabase().FlushChannelCache(t)
+					emptyKeyspace := fmt.Sprintf("/{{.keyspace%d}}", numCollections+1-populated)
+					rest.RequireStatus(t, source.SendAdminRequest(http.MethodGet, emptyKeyspace+"/_changes", ""), http.StatusOK)
+					blockQueries.Store(true)
+
 					ctx := activeRT.Context()
 					ar, err := db.NewActiveReplicator(ctx, &db.ActiveReplicatorConfig{
 						ID:                     sgtest.SafeDocumentName(t, t.Name()),
 						Direction:              direction,
 						RemoteDBURL:            adminDBURL(passiveRT),
 						ActiveDB:               &db.Database{DatabaseContext: activeRT.GetDatabase()},
-						ChangesBatchSize:       10, // several batches, so that the empty collection catches up first
 						ReplicationStatsMap:    dbReplicatorStats(t, activeRT.GetDatabase()),
 						CollectionsEnabled:     true,
 						SupportedBLIPProtocols: sgrRunner.SupportedSubprotocols,
 					})
 					require.NoError(t, err)
 					defer func() { assert.NoError(t, ar.Stop()) }()
+					defer release()
 
 					require.NoError(t, ar.Start(ctx))
+					require.Never(t, func() bool {
+						state, _ := ar.State(ctx)
+						return state == db.ReplicationStateStopped
+					}, 500*time.Millisecond, 10*time.Millisecond, "replication completed before every collection caught up")
+					base.RequireChanClosed(t, feedBlocked)
+
+					release()
 					requireReplicatorState(t, ar, db.ReplicationStateStopped)
 					for i := range numDocs {
 						rest.RequireStatus(t, target.SendAdminRequest(http.MethodGet, docPath(i), ""), http.StatusOK)
@@ -564,4 +603,47 @@ func TestActiveReplicatorOneShotWaitsForAllCollections(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestActiveReplicatorOneShotRepeatedCollection makes sure that a one-shot replication completes when the same local
+// collection is configured more than once.
+func TestActiveReplicatorOneShotRepeatedCollection(t *testing.T) {
+	base.RequireNumTestBuckets(t, 2)
+	base.TestRequiresCollections(t)
+
+	for _, direction := range []db.ActiveReplicatorDirection{db.ActiveReplicatorTypePull, db.ActiveReplicatorTypePush} {
+		t.Run(string(direction), func(t *testing.T) {
+			passiveRT := rest.NewRestTesterMultipleCollections(t, nil, 1)
+			defer passiveRT.Close()
+			activeRT := rest.NewRestTesterMultipleCollections(t, nil, 1)
+			defer activeRT.Close()
+
+			source, target := passiveRT, activeRT
+			if direction == db.ActiveReplicatorTypePush {
+				source, target = activeRT, passiveRT
+			}
+			const docID = "doc1"
+			source.PutDoc(docID, `{}`)
+			source.WaitForPendingChanges()
+
+			collection := activeRT.GetDbCollections()[0]
+			keyspace := collection.ScopeName + "." + collection.Name
+			ctx := activeRT.Context()
+			ar, err := db.NewActiveReplicator(ctx, &db.ActiveReplicatorConfig{
+				ID:                  sgtest.SafeDocumentName(t, t.Name()),
+				Direction:           direction,
+				RemoteDBURL:         adminDBURL(passiveRT),
+				ActiveDB:            &db.Database{DatabaseContext: activeRT.GetDatabase()},
+				ReplicationStatsMap: dbReplicatorStats(t, activeRT.GetDatabase()),
+				CollectionsEnabled:  true,
+				CollectionsLocal:    []string{keyspace, keyspace},
+			})
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, ar.Stop()) }()
+
+			require.NoError(t, ar.Start(ctx))
+			requireReplicatorState(t, ar, db.ReplicationStateStopped)
+			rest.RequireStatus(t, target.SendAdminRequest(http.MethodGet, "/{{.keyspace}}/"+docID, ""), http.StatusOK)
+		})
+	}
 }

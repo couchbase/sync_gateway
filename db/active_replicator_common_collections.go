@@ -168,6 +168,12 @@ func (arc *activeReplicatorCommon) _initCollections() ([]replicationCheckpoint, 
 		}
 
 		collectionContext := newBlipSyncCollectionContext(arc.blipSyncContext.loggingCtx, dbCollection)
+		// only the last entry for a repeated collection gets a feed, so don't wait for the earlier ones
+		for j := range i {
+			if localCollectionsKeyspaces[j] == localCollectionsKeyspaces[i] {
+				blipSyncCollectionContexts[j].caughtUp = true
+			}
+		}
 		blipSyncCollectionContexts[i] = collectionContext
 		collectionCheckpoints[i] = *checkpoint
 
