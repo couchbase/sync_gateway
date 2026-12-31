@@ -10,7 +10,7 @@ require (
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/couchbase/cbgt v1.4.15-0.20260925074949-0c7e969a5c41
 	github.com/couchbase/clog v0.1.0
-	github.com/couchbase/go-blip v0.0.0-20260106113615-002c1b20b67a
+	github.com/couchbase/go-blip v0.0.0-20261231143105-2a582a8bd4da
 	github.com/couchbase/gocb/v2 v2.13.1
 	github.com/couchbase/gocbcore/v10 v10.10.1
 	github.com/couchbase/gomemcached v0.3.3
