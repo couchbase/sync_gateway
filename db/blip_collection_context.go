@@ -11,6 +11,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/couchbase/sync_gateway/base"
@@ -38,6 +39,8 @@ type blipSyncCollectionContext struct {
 	sendReplacementRevs bool
 	// set if the client has requested a filtered set of channels
 	channels base.Set
+	// set once a one-shot active replicator has caught up on this collection, guarded by the blipCollections lock
+	caughtUp bool
 }
 
 // blipCollections is a container for all collections blip is aware of.
@@ -129,6 +132,23 @@ func (b *blipCollections) getAll() []*blipSyncCollectionContext {
 	}
 	collections = append(collections, b.collectionContexts...)
 	return collections
+}
+
+// markCaughtUp records that a collection has caught up. It returns true only for the call that leaves every collection
+// caught up, so that a one-shot replication is completed once.
+func (b *blipCollections) markCaughtUp(collectionCtx *blipSyncCollectionContext) (allCaughtUp bool) {
+	b.Lock()
+	defer b.Unlock()
+	if collectionCtx.caughtUp {
+		return false
+	}
+	collectionCtx.caughtUp = true
+	if b.nonCollectionAwareContext != nil && !b.nonCollectionAwareContext.caughtUp {
+		return false
+	}
+	return !slices.ContainsFunc(b.collectionContexts, func(c *blipSyncCollectionContext) bool {
+		return !c.caughtUp
+	})
 }
 
 // hasNamedCollections returns true if named collections have been set.

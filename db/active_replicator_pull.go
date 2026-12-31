@@ -179,9 +179,13 @@ func (apr *ActivePullReplicator) registerCheckpointerCallbacks(c *activeReplicat
 	blipSyncContextCollection.sgr2PullAddExpectedSeqsCallback = c.Checkpointer.AddExpectedSeqIDAndRevs
 	blipSyncContextCollection.sgr2PullProcessedSeqCallback = c.Checkpointer.AddProcessedSeqIDAndRev
 
-	// Trigger complete for non-continuous replications when caught up
+	// Trigger complete for non-continuous replications when every collection has caught up
 	if !apr.config.Continuous {
+		collections := apr.blipSyncContext.collections
 		blipSyncContextCollection.emptyChangesMessageCallback = func() {
+			if !collections.markCaughtUp(blipSyncContextCollection) {
+				return
+			}
 			// Complete blocks waiting for pending rev messages, so needs its own goroutine
 			base.TracefCtx(apr.ctx, base.KeyReplicate, "calling complete from registerCheckpointerCallbacks, because we have empty callback")
 			go apr.Complete()
