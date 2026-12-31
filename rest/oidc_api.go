@@ -187,7 +187,7 @@ func (h *handler) handleOIDCCallback() error {
 	if !ok {
 		return base.HTTPErrorf(http.StatusInternalServerError, "No id_token field in oauth2 token.")
 	}
-	base.InfofCtx(h.ctx(), base.KeyAuth, "Obtained token from Authorization Server: %v", rawIDToken)
+	base.InfofCtx(h.ctx(), base.KeyAuth, "Obtained token from Authorization Server for provider %v", base.UD(provider.Name))
 
 	// Create a Sync Gateway session
 	username, sessionID, err := h.createSessionForTrustedIdToken(rawIDToken, provider)
@@ -240,7 +240,7 @@ func (h *handler) handleOIDCRefresh() error {
 	if !ok {
 		return base.HTTPErrorf(http.StatusInternalServerError, "No id_token field in oauth2 token.")
 	}
-	base.InfofCtx(h.ctx(), base.KeyAuth, "Obtained token from Authorization Server: %v", rawIDToken)
+	base.InfofCtx(h.ctx(), base.KeyAuth, "Obtained token from Authorization Server for provider %v", base.UD(provider.Name))
 
 	username, sessionID, err := h.createSessionForTrustedIdToken(rawIDToken, provider)
 	if err != nil {
