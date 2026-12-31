@@ -15,9 +15,6 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
 
     function unmarshal(v) {return (typeof(v)==='string') ? JSON.parse(v) : v;}
 
-    // Only the admin has no name: GUEST's name is an empty string.
-    function isAdmin(user) {return user.name == null;}
-
     // This is what's passed as the `context` parameter to userFn:
     var Context = {
         user: {
@@ -41,12 +38,10 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
         },
 
         requireAdmin: function() {
-            if (isAdmin(this.user))  return;
             throw("HTTP: 403 Forbidden");
         },
 
         requireUser: function(name) {
-            if (isAdmin(this.user))  return;
             var userName = this.user.name;
             var allowed;
             if (Array.isArray(name)) {
@@ -59,7 +54,6 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
         },
 
         requireRole: function(role) {
-            if (isAdmin(this.user))  return;
             var userRoles = this.user.roles;
             if (Array.isArray(role)) {
                 for (var i = 0; i < role.length; ++i) {
@@ -74,7 +68,6 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
         },
 
         requireAccess: function(channel) {
-            if (isAdmin(this.user))  return;
             var userChannels = this.user.channels;
             if (Array.isArray(channel)) {
                 for (var i = 0; i < channel.length; ++i) {
@@ -108,12 +101,16 @@ function() {    var userFn = (%s);  // <-- substitutes the JS function
 
 
     // Return the JS function that will be invoked repeatedly by the runner:
-    return function (userInfo, arg) {
+    return function (userInfo, arg, isAdmin) {
         var context = Object.create(Context);
         context.user = Object.create(Context.user);
         context.user.name = userInfo.name;
         context.user.roles = userInfo.roles;
         context.user.channels = userInfo.channels;
+        // `isAdmin` must stay local to this function, where userFn can't see or change it.
+        if (isAdmin === true) {
+            context.requireAdmin = context.requireUser = context.requireRole = context.requireAccess = function() {};
+        }
         return userFn(context, arg);
     };
 }()

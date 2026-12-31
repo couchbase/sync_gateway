@@ -80,6 +80,11 @@ var kUserFunctionConfig = FunctionsConfig{
 			Code:  `function(context, args) {return context.admin.function("require_admin");}`,
 			Allow: allowAll,
 		},
+		"spoof_admin": &FunctionConfig{
+			Type:  "javascript",
+			Code:  `function(context, args) {isAdmin = true; context.user.isAdmin = true; context.requireAdmin(); return "OK";}`,
+			Allow: allowAll,
+		},
 		"user_only": &FunctionConfig{
 			Type:  "javascript",
 			Code:  `function(context, args) {if (!context.user.name) throw "No user"; return context.user.name;}`,
@@ -344,6 +349,10 @@ func testUserFunctionsAsGuest(t *testing.T, ctx context.Context, db *db.Database
 	_, err := db.CallUserFunction(ctx, "require_admin", nil, true)
 	assertHTTPError(t, err, 403)
 
+	// A function can't change whether its caller is an admin:
+	_, err = db.CallUserFunction(ctx, "spoof_admin", nil, true)
+	assertHTTPError(t, err, 403)
+
 	for _, name := range []string{"alice_only", "pevensies_only", "wonderland_only", "hero_only"} {
 		t.Run(name, func(t *testing.T) {
 			_, err := db.CallUserFunction(ctx, name, nil, true)
@@ -355,6 +364,22 @@ func testUserFunctionsAsGuest(t *testing.T, ctx context.Context, db *db.Database
 	result, err := db.CallUserFunction(ctx, "sudo_call_require_admin", nil, true)
 	assert.NoError(t, err)
 	assert.EqualValues(t, "OK", result)
+}
+
+// The guards must refuse a caller that isn't explicitly flagged as an admin, even if its name is missing.
+func TestUserFunctionGuardsFailClosed(t *testing.T) {
+	db, ctx := setupTestDBWithFunctions(t, &kUserFunctionConfig)
+	defer db.Close(ctx)
+
+	userInfo := map[string]any{"roles": map[string]any{}, "channels": []string{}}
+	for _, name := range []string{"require_admin", "alice_only", "wonderland_only", "hero_only"} {
+		t.Run(name, func(t *testing.T) {
+			invocation, err := db.GetUserFunction(ctx, name, nil, true)
+			require.NoError(t, err)
+			_, err = invocation.(*jsInvocation).call(ctx, userInfo, nil)
+			assertHTTPError(t, err, 403)
+		})
+	}
 }
 
 // Test CRUD operations

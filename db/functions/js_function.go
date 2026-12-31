@@ -34,11 +34,14 @@ func (fn *jsInvocation) Iterate() (sgbucket.QueryResultIterator, error) {
 }
 
 func (fn *jsInvocation) Run(ctx context.Context) (any, error) {
-	syncCtx, err := db.MakeUserCtx(fn.db.User(), base.DefaultScope, base.DefaultCollection)
+	user := fn.db.User()
+	userCtx, err := db.MakeUserCtx(user, base.DefaultScope, base.DefaultCollection)
 	if err != nil {
 		return nil, err
 	}
-	return fn.call(ctx, syncCtx, fn.args)
+	// Only the admin is a nil user: GUEST is a non-nil user with an empty name.
+	isAdmin := user == nil
+	return fn.call(ctx, userCtx, fn.args, isAdmin)
 }
 
 func (fn *jsInvocation) call(ctx context.Context, jsArgs ...any) (any, error) {
