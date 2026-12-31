@@ -110,7 +110,7 @@ func (b *blipCollections) get(collectionIdx *int) (*blipSyncCollectionContext, e
 		}
 		return b.nonCollectionAwareContext, nil
 	}
-	if len(b.collectionContexts) <= *collectionIdx {
+	if *collectionIdx < 0 || *collectionIdx >= len(b.collectionContexts) {
 		return nil, fmt.Errorf("Collection index %d is outside range indexes set by GetCollections", *collectionIdx)
 	}
 	if b.collectionContexts[*collectionIdx] == nil {

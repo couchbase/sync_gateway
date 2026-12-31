@@ -691,6 +691,18 @@ func (bh *blipHandler) sendBatchOfChanges(sender *blip.Sender, changeArray [][]a
 	return nil
 }
 
+// changeEntryString returns the string at the given index of a changes or proposeChanges entry, or a 400 error.
+func changeEntryString(change []any, index int, name string) (string, error) {
+	if index >= len(change) {
+		return "", base.HTTPErrorf(http.StatusBadRequest, "Missing %s in change entry", name)
+	}
+	val, ok := change[index].(string)
+	if !ok {
+		return "", base.HTTPErrorf(http.StatusBadRequest, "Invalid type %T for %s in change entry", change[index], name)
+	}
+	return val, nil
+}
+
 // Handles a "changes" request, i.e. a set of changes pushed by the client
 func (bh *blipHandler) handleChanges(rq *blip.Message) error {
 	var ignoreNoConflicts bool
@@ -740,8 +752,14 @@ func (bh *blipHandler) handleChanges(rq *blip.Message) error {
 	versionVectorProtocol := bh.useHLV()
 
 	for _, change := range changeList {
-		docID := change[1].(string)
-		rev := change[2].(string)
+		docID, err := changeEntryString(change, 1, "docID")
+		if err != nil {
+			return err
+		}
+		rev, err := changeEntryString(change, 2, "rev")
+		if err != nil {
+			return err
+		}
 		var missing, possible []string
 
 		if !versionVectorProtocol {
@@ -880,11 +898,20 @@ func (bh *blipHandler) handleProposeChanges(rq *blip.Message) error {
 	versionVectorProtocol := bh.useHLV()
 
 	for i, change := range changeList {
-		docID := change[0].(string)
-		rev := change[1].(string) // rev can represent a RevTree ID or HLV current version
+		docID, err := changeEntryString(change, 0, "docID")
+		if err != nil {
+			return err
+		}
+		rev, err := changeEntryString(change, 1, "rev") // rev can represent a RevTree ID or HLV current version
+		if err != nil {
+			return err
+		}
 		parentRevID := ""
 		if len(change) > 2 {
-			parentRevID = change[2].(string)
+			parentRevID, err = changeEntryString(change, 2, "parent rev")
+			if err != nil {
+				return err
+			}
 		}
 		var status ProposedRevStatus
 		var currentRev string

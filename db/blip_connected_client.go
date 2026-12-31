@@ -94,7 +94,11 @@ func (bh *blipHandler) handleFunction(rq *blip.Message) error {
 		return base.HTTPErrorf(http.StatusBadRequest, "Missing 'name'")
 	}
 
-	requestParams, err := bh.parseJsonBody(rq, bh.db.Options.UserFunctions.MaxRequestSize)
+	var maxRequestSize *int
+	if bh.db.Options.UserFunctions != nil {
+		maxRequestSize = bh.db.Options.UserFunctions.MaxRequestSize
+	}
+	requestParams, err := bh.parseJsonBody(rq, maxRequestSize)
 	if err != nil {
 		return err
 	}
